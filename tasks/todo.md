@@ -22,3 +22,15 @@
 - [x] Set `entry: "blood_pdf_recovery.main"` in `package.blood`
 - [x] Add `cli_tests.blood` covering flag parsing, stdout/stderr contract, exit codes, and checkpoint removal
 - [x] Pass `blood check`, `blood test`, `blood lint`, and `blood build`
+
+## Phase 5: Repository Excellence
+- [x] Ignore `blood_pdf_recovery` and `files-to-process/` in `.gitignore`
+- [x] Pin `toolchain: "0.0.28"` in `package.blood`
+- [x] Validate `/R` (2 or 3), `/Length` (`8..=128`, multiple of `8`), and `parse_int` overflow in `pdf.blood`
+- [x] Wire exact-order sequential checkpointing when `--checkpoint` is provided in `search.blood` and reuse `build_bar`
+- [x] Remove unused `--dramatic` flag, route `--help` to `stdout`, respect `NO_COLOR`, and format `CliError` messages in `cli.blood`
+- [x] Add edge-case tests in `crypto_tests.blood`, `search_tests.blood`, and `cli_tests.blood`
+- [x] Add `README.md`, `docs/architecture.md`, `assets/wordmark.svg`, `SECURITY.md`, `CONTRIBUTING.md`, `CHANGELOG.md`, `.editorconfig`, and `.github/pull_request_template.md`
+- [x] Replace real personal test fixtures with synthetic vectors (`QWRAB4291Q` / `QWRXXXXX1Q`)
+- [x] Add MIT `LICENSE`, `.github/workflows/ci.yml` (SHA-256 verified Blood `0.0.28`), and remove stale `blood_pdf_recovery` binary
+- [ ] Owner action: move `files-to-process/` outside the repo and run coordinated git history rewrite (`git filter-repo`) if purging prior commits from remote history

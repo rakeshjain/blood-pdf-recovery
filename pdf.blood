@@ -18,6 +18,7 @@ pub enum PdfError {
     MissingTrailer,
     MissingEncryptObject,
     UnsupportedFilter,
+    UnsupportedRevision { revision: u64 },
     MissingField { name: str },
     Malformed { detail: str },
 }
@@ -374,12 +375,17 @@ priv fn parse_int(data: [u8], start: u64) -> (i64, u64) fails { PdfError } {
         let byte = data[cursor]
         if byte < BYTE_ZERO || byte > BYTE_NINE { break (total, cursor) }
         let digit = (byte - BYTE_ZERO).to_i64()
-        let next_total = if negative {
-            total * 10 - digit
+        if negative {
+            if total < -922337203685477580i64 || (total == -922337203685477580i64 && digit > 8) {
+                fail PdfError.Malformed { detail: "integer overflow in PDF dictionary" }
+            }
+            continue(cursor + 1, total * 10 - digit)
         } else {
-            total * 10 + digit
+            if total > 922337203685477580i64 || (total == 922337203685477580i64 && digit > 7) {
+                fail PdfError.Malformed { detail: "integer overflow in PDF dictionary" }
+            }
+            continue(cursor + 1, total * 10 + digit)
         }
-        continue(cursor + 1, next_total)
     }
     if end_pos == start_digits {
         fail PdfError.Malformed { detail: "expected integer digits" }
@@ -532,11 +538,15 @@ pub fn parse_encryption_dict(data: [u8]) -> EncryptionInfo fails { PdfError } {
     if revision_raw < 0 {
         fail PdfError.Malformed { detail: "/R must be non-negative" }
     }
+    let revision = revision_raw.to_u64()
+    if revision != 2 && revision != 3 {
+        fail PdfError.UnsupportedRevision { revision }
+    }
     let key_length_bits: u64 = 40
     if find_dict_value(enc_dict, std.bytes.of_str("Length").view_of())? is .Some(len_pos) {
         let (len_raw, _) = parse_int(enc_dict, len_pos)?
-        if len_raw <= 0 {
-            fail PdfError.Malformed { detail: "/Length must be positive" }
+        if len_raw < 8 || len_raw > 128 || len_raw % 8 != 0 {
+            fail PdfError.Malformed { detail: "/Length must be a multiple of 8 between 8 and 128" }
         }
         key_length_bits = len_raw.to_u64()
     }
@@ -547,7 +557,7 @@ pub fn parse_encryption_dict(data: [u8]) -> EncryptionInfo fails { PdfError } {
         permissions,
         id1,
         key_length_bits,
-        revision: revision_raw.to_u64(),
+        revision,
     }
 }
 

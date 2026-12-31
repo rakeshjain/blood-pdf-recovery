@@ -7,12 +7,12 @@ priv fn fixture_r3_pdf() -> Vec<u8> {
     text.push("3 0 obj\n<<\n/Type /Catalog\n/Pages 2 0 R\n>>\nendobj\n")
     text.push("4 0 obj\n<<\n/Type /Page\n/Resources <<\n>>\n/MediaBox [ 0.0 0.0 72 72 ]\n/Parent 2 0 R\n>>\nendobj\n")
     text.push("5 0 obj\n<<\n/V 2\n/R 3\n/Length 128\n/P 4294967292\n/Filter /Standard\n")
-    text.push("/O <058dd6a7646b79aeddf5a3e27a0f21c4d6cd22791d9714895cecd83de15846ca>\n")
-    text.push("/U <432b69f4e67d84f56aff7a043f51153128bf4e5e4e758a4164004e56fffa0108>\n")
+    text.push("/O <112233445566778899aabbccddeeff00102030405060708090a0b0c0d0e0f011>\n")
+    text.push("/U <ae2096eab5b40cf8a19795a578d86eb628bf4e5e4e758a4164004e56fffa0108>\n")
     text.push(">>\nendobj\n")
     text.push("xref\n0 6\n0000000000 65535 f \n")
     text.push("trailer\n<<\n/Size 6\n/Root 3 0 R\n/Info 1 0 R\n")
-    text.push("/ID [ <105a5a70fb40bb119150704e32cbc92c> <105a5a70fb40bb119150704e32cbc92c> ]\n")
+    text.push("/ID [ <0102030405060708090a0b0c0d0e0f10> <0102030405060708090a0b0c0d0e0f10> ]\n")
     text.push("/Encrypt 5 0 R\n>>\nstartxref\n474\n%%EOF\n")
     std.bytes.of_str(text)
 }
@@ -58,7 +58,7 @@ test "rc4 is symmetric and matches standard vector" {
     assert std.enc.hex_str(vector_cipher.view_of()) == "bbf316e8d940af0ad3"
 }
 
-test "derive_key against pypdf R3 fixture" {
+test "derive_key against synthetic R3 fixture" {
     let pdf = fixture_r3_pdf()
     let info = parse_encryption_dict(pdf.view_of())?
     assert info.revision == 3
@@ -66,7 +66,7 @@ test "derive_key against pypdf R3 fixture" {
     assert info.permissions == 4294967292
 
     let key = derive_key(
-        std.bytes.of_str("AKHPC1856B").view_of(),
+        std.bytes.of_str("QWRAB4291Q").view_of(),
         info.o_value.view_of(),
         info.permissions,
         info.id1.view_of(),
@@ -74,14 +74,14 @@ test "derive_key against pypdf R3 fixture" {
         info.revision,
     )?
     assert key.len() == (info.key_length_bits / 8)
-    assert std.enc.hex_str(key.view_of()) == "bf587e978d90ae803ff83dd12600bcd3"
+    assert std.enc.hex_str(key.view_of()) == "bfc9cc80e59d92baabfc3973420f58cf"
 }
 
 test "verify known password matches R3 fixture" {
     let pdf = fixture_r3_pdf()
     let info = parse_encryption_dict(pdf.view_of())?
     assert verify_user_password(
-        std.bytes.of_str("AKHPC1856B").view_of(),
+        std.bytes.of_str("QWRAB4291Q").view_of(),
         info.o_value.view_of(),
         info.u_value.view_of(),
         info.permissions,
@@ -114,13 +114,13 @@ test "compute_user_password_value revision 2" {
         == "f6a7c71fed42d77bee065031a8949365e9347f1520a4d5176a27e4cc43c536e4"
 }
 
-test "verify known and wrong password for pypdf R2 fixture" {
-    let o_value = std.enc.hex_decode_vec("723757cf75bfe24aa0972d197d268b86ee08cf9d5792486da49dcd76328fe8bc")?
-    let u_value = std.enc.hex_decode_vec("020394e3bd613ccc307902d69fd161e214067db49d68dc85f937da5feb98e448")?
-    let id1 = std.enc.hex_decode_vec("e8c2e2589da9e74c7fb446cdafea592b")?
+test "verify known and wrong password for synthetic R2 fixture" {
+    let o_value = std.enc.hex_decode_vec("fedcba98765432100123456789abcdef1133557799bbddff0022446688aaccee")?
+    let u_value = std.enc.hex_decode_vec("bbad365d960a0cd19e13f6fc610a1dced4a7f4f1021599afdb4f146374f8dbfd")?
+    let id1 = std.enc.hex_decode_vec("a1b2c3d4e5f60718293a4b5c6d7e8f90")?
 
     assert verify_user_password(
-        std.bytes.of_str("AKHPC1856B").view_of(),
+        std.bytes.of_str("QWRAB4291Q").view_of(),
         o_value.view_of(),
         u_value.view_of(),
         4294967292,
@@ -189,4 +189,30 @@ test "parse_encryption_dict rejects unencrypted and non-standard PDFs" {
     )
     let non_std_res = try { parse_encryption_dict(non_std.view_of())? }
     assert non_std_res is .Err(.UnsupportedFilter)
+}
+
+test "parse_encryption_dict rejects unsupported revisions invalid length and int overflow" {
+    let r4_pdf = std.bytes.of_str(
+        "%PDF-1.6\ntrailer\n<< /ID [ <00> <00> ] /Encrypt << /Filter /Standard /R 4 /Length 128 /P -4 /O (o) /U (u) >> >>\n%%EOF\n"
+    )
+    let r4_res = try { parse_encryption_dict(r4_pdf.view_of())? }
+    assert r4_res is .Err(.UnsupportedRevision { revision: 4 })
+
+    let r6_pdf = std.bytes.of_str(
+        "%PDF-1.7\ntrailer\n<< /ID [ <00> <00> ] /Encrypt << /Filter /Standard /R 6 /Length 256 /P -4 /O (o) /U (u) >> >>\n%%EOF\n"
+    )
+    let r6_res = try { parse_encryption_dict(r6_pdf.view_of())? }
+    assert r6_res is .Err(.UnsupportedRevision { revision: 6 })
+
+    let bad_len = std.bytes.of_str(
+        "%PDF-1.3\ntrailer\n<< /ID [ <00> <00> ] /Encrypt << /Filter /Standard /R 3 /Length 13 /P -4 /O (o) /U (u) >> >>\n%%EOF\n"
+    )
+    let len_res = try { parse_encryption_dict(bad_len.view_of())? }
+    assert len_res is .Err(.Malformed { .. })
+
+    let overflow = std.bytes.of_str(
+        "%PDF-1.3\ntrailer\n<< /ID [ <00> <00> ] /Encrypt << /Filter /Standard /R 2 /P 99999999999999999999999 /O (o) /U (u) >> >>\n%%EOF\n"
+    )
+    let ov_res = try { parse_encryption_dict(overflow.view_of())? }
+    assert ov_res is .Err(.Malformed { .. })
 }
