@@ -111,6 +111,31 @@ test "parallel search resumes from checkpoint and removes it on success" {
     }
 }
 
+test "multi-row progress renders exact worker count for 3 threads" {
+    let info = search_fixture_info()
+    let mask = MaskedPattern.new("AKHXXXXX6B")?
+    let .Some(known_idx) = mask_index_of(mask, std.bytes.of_str("AKHPC1856B").view_of()) else {
+        assert false
+        return
+    }
+    provide { std.tasks.PoolTasks, std.sys.MemFs, std.sys.Clock.Fixed, std.sys.Stdio.Capture } {
+        let opts = SearchOptions {
+            start_index: known_idx - 20,
+            end_index: known_idx + 20,
+            num_workers: 3,
+        }
+        let result = search(info, .Some(mask), opts, .None, .Color)
+        assert result.password == "AKHPC1856B"
+        let err_out = std.sys.Stdio.Capture.stderr_text()?
+        assert err_out.contains("TOTAL")
+        assert err_out.contains("T0")
+        assert err_out.contains("T1")
+        assert err_out.contains("T2")
+        assert !err_out.contains("T3")
+        assert err_out.contains("FOUND:")
+    }
+}
+
 test "search uses masked pattern only" {
     let mask = MaskedPattern.new("AKHXXXXX6B")?
     assert mask_index_of(mask, std.bytes.of_str("AKHPC1856B").view_of()).is_some()
