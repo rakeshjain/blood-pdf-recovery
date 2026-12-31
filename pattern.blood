@@ -1,0 +1,217 @@
+namespace blood_pdf_recovery
+
+/// Length of every candidate matching `^[A-Z]{3}[ABCFGHLJPT][A-Z][0-9]{4}[A-Z]$`.
+pub const CANDIDATE_LEN: u64 = 10
+
+/// Uppercase ASCII letters A-Z.
+pub const LETTERS: [u8; 26] = [
+    65u8, 66u8, 67u8, 68u8, 69u8, 70u8, 71u8, 72u8, 73u8, 74u8, 75u8, 76u8, 77u8,
+    78u8, 79u8, 80u8, 81u8, 82u8, 83u8, 84u8, 85u8, 86u8, 87u8, 88u8, 89u8, 90u8,
+]
+
+/// Allowed characters at position 3: `ABCFGHLJPT`.
+pub const MIDDLE_SET: [u8; 10] = [
+    65u8, 66u8, 67u8, 70u8, 71u8, 72u8, 76u8, 74u8, 80u8, 84u8,
+]
+
+/// ASCII decimal digits 0-9.
+pub const DIGITS: [u8; 10] = [
+    48u8, 49u8, 50u8, 51u8, 52u8, 53u8, 54u8, 55u8, 56u8, 57u8,
+]
+
+priv const BYTE_UPPER_X: u8 = 88
+priv const FIELD_LETTERS3: u64 = 26 * 26 * 26
+priv const FIELD_MIDDLE: u64 = 10
+priv const FIELD_LETTER: u64 = 26
+priv const FIELD_DIGITS4: u64 = 10000
+priv const FIELD_LETTER_LAST: u64 = 26
+
+/// Total number of candidates matching the master pattern: 1,188,137,600,000.
+pub const TOTAL_CANDIDATES: u64 =
+    FIELD_LETTERS3 * FIELD_MIDDLE * FIELD_LETTER * FIELD_DIGITS4 * FIELD_LETTER_LAST
+
+/// Errors raised when constructing a `MaskedPattern`.
+@derive(Copy, Eq, Show)
+pub enum PatternError {
+    InvalidMaskLength { got: u64 },
+    InvalidMaskChar { pos: u64, byte: u8 },
+}
+
+priv fn find_byte(slice: [u8], target: u8) -> Option<u64> {
+    for idx in 0..slice.len() {
+        if slice[idx] == target {
+            return .Some(idx)
+        }
+    }
+    .None
+}
+
+priv fn domain_for_position(pos: u64) -> Vec<u8> {
+    if pos == 3 {
+        return MIDDLE_SET.to_vec()
+    }
+    if pos >= 5 && pos <= 8 {
+        return DIGITS.to_vec()
+    }
+    LETTERS.to_vec()
+}
+
+/// Build the 10-byte candidate password from five field indices.
+pub fn build_candidate(i0: u64, i1: u64, i2: u64, i3: u64, i4: u64) -> [u8; 10] {
+    [
+        LETTERS[(i0 / (26 * 26)) % 26],
+        LETTERS[(i0 / 26) % 26],
+        LETTERS[i0 % 26],
+        MIDDLE_SET[i1 % FIELD_MIDDLE],
+        LETTERS[i2 % FIELD_LETTER],
+        DIGITS[(i3 / 1000) % 10],
+        DIGITS[(i3 / 100) % 10],
+        DIGITS[(i3 / 10) % 10],
+        DIGITS[i3 % 10],
+        LETTERS[i4 % FIELD_LETTER_LAST],
+    ]
+}
+
+/// Convert a 0-based index into the candidate at that position.
+/// Returns `.None` if `index >= TOTAL_CANDIDATES`.
+pub fn index_to_candidate(index: u64) -> Option<[u8; 10]> {
+    if index >= TOTAL_CANDIDATES {
+        return .None
+    }
+    let rem = index
+    let i4 = rem % FIELD_LETTER_LAST
+    rem = rem / FIELD_LETTER_LAST
+    let i3 = rem % FIELD_DIGITS4
+    rem = rem / FIELD_DIGITS4
+    let i2 = rem % FIELD_LETTER
+    rem = rem / FIELD_LETTER
+    let i1 = rem % FIELD_MIDDLE
+    rem = rem / FIELD_MIDDLE
+    let i0 = rem
+    .Some(build_candidate(i0, i1, i2, i3, i4))
+}
+
+/// Inverse of `index_to_candidate`; returns `.None` if `candidate` does not match the pattern.
+priv fn candidate_to_index(candidate: [u8]) -> Option<u64> {
+    if candidate.len() != CANDIDATE_LEN {
+        return .None
+    }
+    let .Some(c0) = find_byte(LETTERS, candidate[0]) else { return .None }
+    let .Some(c1) = find_byte(LETTERS, candidate[1]) else { return .None }
+    let .Some(c2) = find_byte(LETTERS, candidate[2]) else { return .None }
+    let .Some(i1) = find_byte(MIDDLE_SET, candidate[3]) else { return .None }
+    let .Some(i2) = find_byte(LETTERS, candidate[4]) else { return .None }
+    let .Some(d0) = find_byte(DIGITS, candidate[5]) else { return .None }
+    let .Some(d1) = find_byte(DIGITS, candidate[6]) else { return .None }
+    let .Some(d2) = find_byte(DIGITS, candidate[7]) else { return .None }
+    let .Some(d3) = find_byte(DIGITS, candidate[8]) else { return .None }
+    let .Some(i4) = find_byte(LETTERS, candidate[9]) else { return .None }
+
+    let i0 = c0 * 26 * 26 + c1 * 26 + c2
+    let i3 = d0 * 1000 + d1 * 100 + d2 * 10 + d3
+    let index = i0
+    index = index * FIELD_MIDDLE + i1
+    index = index * FIELD_LETTER + i2
+    index = index * FIELD_DIGITS4 + i3
+    .Some(index * FIELD_LETTER_LAST + i4)
+}
+
+/// Return `true` iff `text` exactly matches `^[A-Z]{3}[ABCFGHLJPT][A-Z][0-9]{4}[A-Z]$`.
+priv fn matches_pattern(text: str) -> bool {
+    candidate_to_index(std.bytes.of_str(text).view_of()).is_some()
+}
+
+/// Enumerate candidates matching both the master pattern and a user mask (`X` = unknown).
+pub struct MaskedPattern {
+    pub mask: str,
+    pub total: u64,
+    priv domains: Vec<Vec<u8>>,
+}
+
+/// Parse a 10-character mask where `X` leaves a position free over its pattern domain.
+pub fn MaskedPattern.new(mask: str) -> MaskedPattern fails { PatternError } {
+    if mask.len() != CANDIDATE_LEN {
+        fail PatternError.InvalidMaskLength { got: mask.len() }
+    }
+    let domains: Vec<Vec<u8>> = Vec.with_capacity(CANDIDATE_LEN)
+    let total: u64 = 1
+    for pos in 0..CANDIDATE_LEN {
+        let domain = domain_for_position(pos)
+        let byte = mask.byte(pos)
+        if byte == BYTE_UPPER_X {
+            total = total * domain.len()
+            domains.push(move domain)
+        } else {
+            if find_byte(domain.view_of(), byte).is_none() {
+                fail PatternError.InvalidMaskChar { pos, byte }
+            }
+            let single: Vec<u8> = [byte]
+            domains.push(move single)
+        }
+    }
+    MaskedPattern {
+        mask: mask.clone(),
+        total,
+        domains,
+    }
+}
+
+/// Total number of candidates in the masked search space.
+pub fn MaskedPattern.len(pattern: MaskedPattern) -> u64 {
+    pattern.total
+}
+
+/// Return the masked candidate at 0-based `index`, or `.None` if out of range.
+pub fn MaskedPattern.candidate_at(pattern: MaskedPattern, index: u64) -> Option<[u8; 10]> {
+    if index >= pattern.total {
+        return .None
+    }
+    let out: [u8; 10] = [0u8; 10]
+    let rem = index
+    loop (step: u64 = 0) {
+        if step >= CANDIDATE_LEN { break }
+        let pos = CANDIDATE_LEN - 1 - step
+        let domain = pattern.domains[pos].view_of()
+        let base = domain.len()
+        out[pos] = domain[rem % base]
+        rem = rem / base
+        continue(step + 1)
+    }
+    .Some(out)
+}
+
+/// Inverse of `candidate_at`; returns `.None` if `candidate` is not in the masked space.
+priv fn MaskedPattern.index_of(pattern: MaskedPattern, candidate: [u8]) -> Option<u64> {
+    if candidate.len() != CANDIDATE_LEN {
+        return .None
+    }
+    let index: u64 = 0
+    let multiplier: u64 = 1
+    loop (step: u64 = 0) {
+        if step >= CANDIDATE_LEN { break }
+        let pos = CANDIDATE_LEN - 1 - step
+        let domain = pattern.domains[pos].view_of()
+        let base = domain.len()
+        let .Some(digit) = find_byte(domain, candidate[pos]) else { return .None }
+        index = index + digit * multiplier
+        multiplier = multiplier * base
+        continue(step + 1)
+    }
+    .Some(index)
+}
+
+priv fn mask_index_of(pattern: MaskedPattern, candidate: [u8]) -> Option<u64> {
+    pattern.index_of(candidate)
+}
+
+/// Return `true` iff `candidate` belongs to this masked search space.
+priv fn MaskedPattern.contains(pattern: MaskedPattern, candidate: [u8]) -> bool {
+    pattern.index_of(candidate).is_some()
+}
+
+test "mask contains checks membership" {
+    let mask = MaskedPattern.new("AKHXXXXX6B")?
+    assert mask.contains(std.bytes.of_str("AKHPC1856B").view_of())
+    assert !mask.contains(std.bytes.of_str("AKHPC1857B").view_of())
+    assert !mask.contains(std.bytes.of_str("ZZZZZZZZZZ").view_of())
+}

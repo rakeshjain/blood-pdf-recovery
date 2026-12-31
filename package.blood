@@ -1,4 +1,5 @@
 Package {
     name: "blood_pdf_recovery"
     version: "0.1.0"
+    entry: "blood_pdf_recovery.main"
 }

@@ -1,0 +1,673 @@
+namespace blood_pdf_recovery
+
+/// Persisted JSON checkpoint written next to the PDF for resume support.
+@derive(std.Json, Copy, Eq, Show)
+pub struct Checkpoint {
+    pub next_index: u64,
+}
+
+/// Outcome of a candidate search.
+@derive(Eq, Show)
+pub struct SearchResult {
+    pub password: str,
+    pub index: u64,
+    pub checked: u64,
+    pub elapsed_ns: u64,
+}
+
+/// Optional tuning parameters for `search`.
+@derive(Copy, Eq, Show)
+pub struct SearchOptions {
+    pub start_index: u64 = 0,
+    pub end_index: u64 = 0,
+    pub num_workers: u64 = 0,
+    pub chunk_size: u64 = 2_000_000,
+    pub checkpoint_interval: u64 = 100_000,
+}
+
+priv struct MatchHit {
+    index: u64,
+    candidate: Vec<u8>,
+}
+
+@derive(Copy)
+priv struct ChunkRange {
+    start: u64,
+    end: u64,
+}
+
+/// Return the default checkpoint file path placed next to `pdf_path`.
+priv fn checkpoint_path_for(pdf_path: str) -> str {
+    "${pdf_path}.checkpoint"
+}
+
+/// Write a JSON checkpoint containing `next_index` to `path`.
+priv fn write_checkpoint(path: str, next_index: u64) needs { std.sys.Fs } fails { std.sys.IoError } {
+    let text = std.json.encode(Checkpoint { next_index })
+    text.push("\n")
+    std.sys.Fs.write(path, std.bytes.of_str(text))?
+}
+
+/// Read `next_index` from a JSON checkpoint file, or `.None` if absent or malformed.
+pub fn read_checkpoint(path: str) -> Option<u64> needs { std.sys.Fs } {
+    let present = std.sys.Fs.exists(path) ?? false
+    if !present {
+        return .None
+    }
+    let text = try { std.sys.Fs.read_text(path)? } catch {
+        std.sys.IoError { .. } | std.Malformed { .. } => return .None
+    }
+    let checkpoint = try { std.json.decode<Checkpoint>(text)? } catch {
+        std.json.Bad { .. } => return .None
+    }
+    .Some(checkpoint.next_index)
+}
+
+/// Remove a checkpoint file if it exists, ignoring missing/removal errors.
+pub fn remove_checkpoint(path: str) needs { std.sys.Fs } {
+    let present = std.sys.Fs.exists(path) ?? false
+    if !present {
+        return
+    }
+    try { std.sys.Fs.remove(path)? } catch {
+        std.sys.IoError { .. } => return
+    }
+}
+
+priv fn candidate_at_space(pattern: Option<view MaskedPattern>, index: u64) -> Option<[u8; 10]> {
+    match pattern {
+        .Some(masked) => masked.candidate_at(index),
+        .None => index_to_candidate(index),
+    }
+}
+
+priv fn candidate_to_str(bytes: [u8]) -> str {
+    std.text.from_utf8_slice(bytes) ?? ""
+}
+
+priv fn resolve_end_index(pattern: Option<view MaskedPattern>, opts: SearchOptions) -> u64 {
+    if opts.end_index > 0 {
+        return opts.end_index
+    }
+    match pattern {
+        .Some(masked) => masked.len(),
+        .None => TOTAL_CANDIDATES,
+    }
+}
+
+priv fn resolve_workers(opts: SearchOptions) -> u64 needs { std.tasks.Tasks } {
+    let requested = if opts.num_workers > 0 {
+        opts.num_workers
+    } else {
+        std.tasks.Tasks.width()
+    }
+    std.num.clamp(requested, 1u64, 64u64)
+}
+
+priv fn resolve_start_index(
+    opts: SearchOptions,
+    checkpoint_path: Option<view str>,
+) -> u64 needs { std.sys.Fs } {
+    match checkpoint_path {
+        .Some(path) => {
+            match read_checkpoint(path) {
+                .Some(saved) => std.num.max(opts.start_index, saved),
+                .None => opts.start_index,
+            }
+        }
+        .None => opts.start_index,
+    }
+}
+
+priv const BAR_WIDTH: u64 = 44
+priv const RENDER_INTERVAL_NS: u64 = 16_666_667
+priv const MAX_MULTI_ROWS: u64 = 8
+
+@derive(Copy, Eq, Show)
+priv enum WorkerState {
+    Running,
+    Done,
+    Found,
+}
+
+@derive(Copy)
+priv struct WorkerStatus {
+    checked: u64,
+    total: u64,
+    current: [u8; 10],
+    has_current: bool,
+    state: WorkerState,
+}
+
+priv struct MultiProgress {
+    last_render_ns: u64,
+    drawn: bool,
+    workers: Vec<WorkerStatus>,
+}
+
+priv fn build_worker_slices(start_index: u64, end_index: u64, workers: u64) -> Vec<ChunkRange> {
+    let remaining = end_index - start_index
+    let effective_workers = std.num.min(workers, remaining)
+    let base_size = remaining / effective_workers
+    let extra = remaining % effective_workers
+    let slices: Vec<ChunkRange> = Vec.with_capacity(effective_workers)
+    let cursor = start_index
+    for idx in 0..effective_workers {
+        let len = base_size + if idx < extra { 1u64 } else { 0u64 }
+        let slice_end = cursor + len
+        slices.push(ChunkRange { start: cursor, end: slice_end })
+        cursor = slice_end
+    }
+    slices
+}
+
+priv fn init_multi_progress(
+    start_time: u64,
+    slices: [ChunkRange],
+    pattern: Option<view MaskedPattern>,
+) -> MultiProgress {
+    let workers: Vec<WorkerStatus> = Vec.with_capacity(slices.len())
+    for slice in slices {
+        let (current, has_current) = match candidate_at_space(pattern, slice.start) {
+            .Some(bytes) => (bytes, true),
+            .None => ([0u8; 10], false),
+        }
+        workers.push(WorkerStatus {
+            checked: 0,
+            total: slice.end - slice.start,
+            current,
+            has_current,
+            state: .Running,
+        })
+    }
+    MultiProgress {
+        last_render_ns: start_time,
+        drawn: false,
+        workers,
+    }
+}
+
+priv fn build_bar(checked: u64, total: u64, color_on: bool) -> (str, u64) {
+    let safe_total = std.num.max(total, 1u64)
+    let percent = std.num.min(100u64, (checked * 100) / safe_total)
+    let filled = (BAR_WIDTH * percent) / 100
+    let bar_fill = ""
+    for _ in 0..filled { bar_fill.push("#") }
+    let bar_rest = ""
+    for _ in filled..BAR_WIDTH { bar_rest.push("-") }
+    ("${colorize(bar_fill, ANSI_GREEN, color_on)}$bar_rest", percent)
+}
+
+priv fn calc_rate(checked: u64, elapsed_ns: u64) -> u64 {
+    let elapsed_ms = elapsed_ns / 1_000_000
+    if elapsed_ms > 0 { (checked * 1000) / elapsed_ms } else { 0u64 }
+}
+
+priv fn pad_percent(percent: u64) -> str {
+    if percent < 10 {
+        "  $percent%"
+    } else if percent < 100 {
+        " $percent%"
+    } else {
+        "$percent%"
+    }
+}
+
+priv fn format_multi_frame(
+    state: MultiProgress,
+    total_space: u64,
+    elapsed_ns: u64,
+    color_on: bool,
+    final_status: Option<view str>,
+) -> str {
+    let total_checked: u64 = 0
+    for w in state.workers {
+        total_checked = total_checked + w.checked
+    }
+    let out = ""
+    if state.drawn {
+        let lines = 1 + state.workers.len()
+        out.push("\x1b[${lines}A\r")
+    }
+    let safe_total = std.num.max(total_space, 1u64)
+    let (tot_bar, tot_pct) = build_bar(total_checked, safe_total, color_on)
+    let tot_rate = calc_rate(total_checked, elapsed_ns)
+    let tot_pct_str = colorize(pad_percent(tot_pct), ANSI_YELLOW, color_on)
+    let tot_cnt_str = "${colorize("$total_checked", ANSI_CYAN, color_on)}/${colorize("$safe_total", ANSI_CYAN, color_on)}"
+    let tot_rate_str = colorize("$tot_rate", ANSI_CYAN, color_on)
+    let tot_time_str = colorize(format_elapsed(elapsed_ns), ANSI_MAGENTA, color_on)
+    match final_status {
+        .Some(status) => {
+            out.push("TOTAL [$tot_bar] $tot_pct_str | $tot_cnt_str | $tot_rate_str cand/s | $status\x1b[K\n")
+        }
+        .None => {
+            out.push("TOTAL [$tot_bar] $tot_pct_str | $tot_cnt_str | $tot_rate_str cand/s | $tot_time_str\x1b[K\n")
+        }
+    }
+    for idx in 0..state.workers.len() {
+        let w = state.workers[idx]
+        let (w_bar, w_pct) = build_bar(w.checked, w.total, color_on)
+        let w_rate = calc_rate(w.checked, elapsed_ns)
+        let w_pct_str = colorize(pad_percent(w_pct), ANSI_YELLOW, color_on)
+        let w_rate_str = colorize("$w_rate", ANSI_CYAN, color_on)
+        let label = "  T$idx "
+        let tail = match w.state {
+            .Found => colorize("FOUND!", ANSI_BRIGHT_GREEN_BOLD, color_on),
+            .Done => "done",
+            .Running => {
+                let cand = if w.has_current { candidate_to_str(w.current) } else { "" }
+                "trying: ${colorize(cand, ANSI_WHITE_BOLD, color_on)}"
+            }
+        }
+        out.push("$label [$w_bar] $w_pct_str | $w_rate_str cand/s | $tail\x1b[K\n")
+    }
+    out
+}
+
+priv fn update_worker_progress(
+    worker_id: u64,
+    checked_in_slice: u64,
+    candidate: [u8; 10],
+    progress: ProgressMode,
+    multi_row: bool,
+    total_space: u64,
+    start_time: u64,
+    checked_total: std.sync.Atomic<u64>,
+    render_mutex: view std.sync.Mutex<MultiProgress>,
+) needs { std.sys.Clock, std.sys.Stdio } {
+    if progress == .Quiet {
+        return
+    }
+    let now = std.sys.Clock.now()
+    let color_on = progress == .Color
+    let _ = render_mutex.try_with { mut state =>
+        state.workers[worker_id].checked = checked_in_slice
+        state.workers[worker_id].current = candidate
+        state.workers[worker_id].has_current = true
+        if !state.drawn || (now - state.last_render_ns) >= RENDER_INTERVAL_NS {
+            if multi_row {
+                let frame = format_multi_frame(state, total_space, now - start_time, color_on, .None)
+                write_stderr_raw(frame)
+            } else {
+                let checked = checked_total.load(.Relaxed)
+                render_progress_frame(checked, total_space, now - start_time, candidate_to_str(candidate), color_on)
+            }
+            state.drawn = true
+            state.last_render_ns = now
+        }
+    }
+}
+
+priv fn scan_worker_slice(
+    worker_id: u64,
+    info: EncryptionInfo,
+    pattern: Option<view MaskedPattern>,
+    range: ChunkRange,
+    total_space: u64,
+    start_time: u64,
+    progress: ProgressMode,
+    multi_row: bool,
+    found_flag: std.sync.Atomic<bool>,
+    found_match: view std.sync.Mutex<Option<MatchHit>>,
+    checked_total: std.sync.Atomic<u64>,
+    render_mutex: view std.sync.Mutex<MultiProgress>,
+) needs { std.sys.Clock, std.sys.Stdio } {
+    let local_checked: u64 = 0
+    let flushed_checked: u64 = 0
+    let won = false
+    let last_candidate: [u8; 10] = [0u8; 10]
+    let has_last = false
+    for index in range.start..range.end {
+        if (local_checked & 63u64) == 0u64 && found_flag.load(.Acquire) {
+            break
+        }
+        let .Some(candidate) = candidate_at_space(pattern, index) else { continue }
+        local_checked = local_checked + 1
+        last_candidate = candidate
+        has_last = true
+        if (local_checked & 255u64) == 0u64 {
+            let _ = checked_total.fetch_add(256u64, .Relaxed)
+            flushed_checked = flushed_checked + 256u64
+            local_checked = local_checked - 256u64
+            update_worker_progress(
+                worker_id,
+                flushed_checked + local_checked,
+                candidate,
+                progress,
+                multi_row,
+                total_space,
+                start_time,
+                checked_total,
+                render_mutex,
+            )
+        }
+        if verify_user_password(
+            candidate,
+            info.o_value.view_of(),
+            info.u_value.view_of(),
+            info.permissions,
+            info.id1.view_of(),
+            info.key_length_bits,
+            info.revision,
+        ) {
+            won = true
+            found_flag.store(true, .Release)
+            found_match.with { mut slot =>
+                let replace = match slot {
+                    .None => true,
+                    .Some(existing) => index < existing.index,
+                }
+                if replace {
+                    slot = .Some(MatchHit {
+                        index,
+                        candidate: candidate.to_vec(),
+                    })
+                }
+            }
+            break
+        }
+    }
+    if local_checked > 0 {
+        let _ = checked_total.fetch_add(local_checked, .Relaxed)
+    }
+    let final_checked = flushed_checked + local_checked
+    render_mutex.with { mut state =>
+        state.workers[worker_id].checked = final_checked
+        if has_last {
+            state.workers[worker_id].current = last_candidate
+            state.workers[worker_id].has_current = true
+        }
+        state.workers[worker_id].state = if won { .Found } else { .Done }
+    }
+}
+
+/// Parallel brute-force search over the full pattern space or a `MaskedPattern`.
+///
+/// Splits the search space into one slice per worker thread so each thread owns
+/// a dedicated progress row (`T0..T{n-1}`) under `TOTAL` when stderr is a TTY
+/// and `workers <= 8`. Falls back to a single progress line otherwise.
+///
+/// If `checkpoint_path` is provided, search resumes from `max(opts.start_index, checkpoint.next_index)`
+/// and removes the checkpoint file when the password is found.
+pub fn search(
+    info: EncryptionInfo,
+    pattern: Option<view MaskedPattern>,
+    opts: SearchOptions,
+    checkpoint_path: Option<view str>,
+    progress: ProgressMode,
+) -> SearchResult needs { std.tasks.Tasks, std.sys.Fs, std.sys.Clock, std.sys.Stdio } {
+    let end_index = resolve_end_index(pattern, opts)
+    let start_index = resolve_start_index(opts, checkpoint_path)
+    if start_index >= end_index {
+        return SearchResult {
+            password: "",
+            index: start_index,
+            checked: 0,
+            elapsed_ns: 0,
+        }
+    }
+
+    let start_time = std.sys.Clock.now()
+    let workers = resolve_workers(opts)
+    let slices = build_worker_slices(start_index, end_index, workers)
+    let active_workers = slices.len()
+    let multi_row = progress == .Color && active_workers <= MAX_MULTI_ROWS
+    let found_flag = std.sync.Atomic.new(false)
+    let found_match: std.sync.Mutex<Option<MatchHit>> = std.sync.Mutex.new(.None)
+    let checked_total = std.sync.Atomic.new(0u64)
+    let render_mutex = std.sync.Mutex.new(init_multi_progress(start_time, slices.view_of(), pattern))
+
+    if progress != .Quiet {
+        render_mutex.with { mut state =>
+            if multi_row {
+                let frame = format_multi_frame(state, end_index, 0, true, .None)
+                write_stderr_raw(frame)
+            } else {
+                let initial = match candidate_at_space(pattern, start_index) {
+                    .Some(bytes) => candidate_to_str(bytes),
+                    .None => "",
+                }
+                render_progress_frame(0, end_index, 0, initial, progress == .Color)
+            }
+            state.drawn = true
+        }
+    }
+
+    std.tasks.for_n_unordered(active_workers, active_workers) { worker_id =>
+        if found_flag.load(.Acquire) { return }
+        let range = slices[worker_id]
+        scan_worker_slice(
+            worker_id,
+            info,
+            pattern,
+            range,
+            end_index,
+            start_time,
+            progress,
+            multi_row,
+            found_flag,
+            found_match,
+            checked_total,
+            render_mutex,
+        )
+    }
+
+    let elapsed_ns = std.sys.Clock.now() - start_time
+    let final_progress = std.sync.Mutex.into_inner(move render_mutex)
+    let total_checked = std.sync.Atomic.into_inner(move checked_total)
+    let match_opt = std.sync.Mutex.into_inner(move found_match)
+    match match_opt {
+        .Some(hit) => {
+            let password = candidate_to_str(hit.candidate.view_of())
+            if progress != .Quiet {
+                if multi_row {
+                    let status = "${colorize("FOUND:", ANSI_BRIGHT_GREEN_BOLD, true)} $password in ${format_elapsed(elapsed_ns)}"
+                    write_stderr_raw(format_multi_frame(final_progress, end_index, elapsed_ns, true, .Some(status)))
+                } else {
+                    finish_progress_frame(true, total_checked, end_index, elapsed_ns, password, progress == .Color)
+                }
+            }
+            if checkpoint_path is .Some(path) {
+                remove_checkpoint(path)
+            }
+            SearchResult {
+                password,
+                index: hit.index,
+                checked: total_checked,
+                elapsed_ns,
+            }
+        }
+        .None => {
+            if progress != .Quiet {
+                if multi_row {
+                    let status = "${colorize("exhausted", ANSI_BRIGHT_RED, true)} in ${format_elapsed(elapsed_ns)}"
+                    write_stderr_raw(format_multi_frame(final_progress, end_index, elapsed_ns, true, .Some(status)))
+                } else {
+                    finish_progress_frame(false, total_checked, end_index, elapsed_ns, "", progress == .Color)
+                }
+            }
+            SearchResult {
+                password: "",
+                index: end_index,
+                checked: total_checked,
+                elapsed_ns,
+            }
+        }
+    }
+}
+
+priv const ANSI_RESET: str = "\x1b[0m"
+priv const ANSI_BOLD: str = "\x1b[1m"
+priv const ANSI_GREEN: str = "\x1b[32m"
+priv const ANSI_YELLOW: str = "\x1b[33m"
+priv const ANSI_MAGENTA: str = "\x1b[35m"
+priv const ANSI_CYAN: str = "\x1b[36m"
+priv const ANSI_WHITE_BOLD: str = "\x1b[37;1m"
+priv const ANSI_BRIGHT_GREEN_BOLD: str = "\x1b[92;1m"
+priv const ANSI_BRIGHT_RED: str = "\x1b[91m"
+
+/// Wrap `text` in an ANSI escape code when color output is enabled.
+pub fn colorize(text: str, code: str, enabled: bool) -> str {
+    if !enabled {
+        return text.clone()
+    }
+    "${code}${text}${ANSI_RESET}"
+}
+
+/// Format an elapsed duration in nanoseconds as `Xs.mmms` or `XmSS.mmms`.
+pub fn format_elapsed(elapsed_ns: u64) -> str {
+    let total_ms = elapsed_ns / 1_000_000
+    let minutes = total_ms / 60_000
+    let secs = (total_ms % 60_000) / 1000
+    let millis = total_ms % 1000
+    let ms_pad = if millis < 10 {
+        "00$millis"
+    } else if millis < 100 {
+        "0$millis"
+    } else {
+        "$millis"
+    }
+    if minutes > 0 {
+        let sec_pad = if secs < 10 { "0$secs" } else { "$secs" }
+        return "${minutes}m${sec_pad}.${ms_pad}s"
+    }
+    "${secs}.${ms_pad}s"
+}
+
+priv fn write_stderr_raw(text: str) needs { std.sys.Stdio } {
+    try { std.sys.Stdio.write_err_bytes(std.bytes.of_str(text).view_of())? } catch {
+        std.sys.IoError { .. } => return
+    }
+}
+
+priv fn render_progress_frame(
+    checked: u64,
+    total: u64,
+    elapsed_ns: u64,
+    current: str,
+    color_on: bool,
+) needs { std.sys.Stdio } {
+    let safe_total = std.num.max(total, 1u64)
+    let percent = std.num.min(100u64, (checked * 100) / safe_total)
+    let filled = (BAR_WIDTH * percent) / 100
+    let bar_fill = ""
+    for _ in 0..filled { bar_fill.push("#") }
+    let bar_rest = ""
+    for _ in filled..BAR_WIDTH { bar_rest.push("-") }
+    let elapsed_ms = elapsed_ns / 1_000_000
+    let rate = if elapsed_ms > 0 { (checked * 1000) / elapsed_ms } else { 0u64 }
+    let bar = "${colorize(bar_fill, ANSI_GREEN, color_on)}$bar_rest"
+    let pct_str = colorize("${percent}%", ANSI_YELLOW, color_on)
+    let count_str = "${colorize("$checked", ANSI_CYAN, color_on)}/${colorize("$safe_total", ANSI_CYAN, color_on)}"
+    let rate_str = colorize("$rate", ANSI_CYAN, color_on)
+    let time_str = colorize(format_elapsed(elapsed_ns), ANSI_MAGENTA, color_on)
+    let cand_str = colorize(current, ANSI_WHITE_BOLD, color_on)
+    write_stderr_raw("\r[$bar] $pct_str | $count_str | $rate_str cand/s | $time_str | trying: $cand_str")
+}
+
+priv fn finish_progress_frame(
+    found: bool,
+    checked: u64,
+    total: u64,
+    elapsed_ns: u64,
+    password: str,
+    color_on: bool,
+) needs { std.sys.Stdio } {
+    let safe_total = std.num.max(total, 1u64)
+    let bar_fill = ""
+    for _ in 0..BAR_WIDTH { bar_fill.push("#") }
+    let elapsed_ms = elapsed_ns / 1_000_000
+    let rate = if elapsed_ms > 0 { (checked * 1000) / elapsed_ms } else { 0u64 }
+    let status = if found {
+        "${colorize("FOUND:", ANSI_BRIGHT_GREEN_BOLD, color_on)} $password in ${format_elapsed(elapsed_ns)}"
+    } else {
+        "${colorize("exhausted", ANSI_BRIGHT_RED, color_on)} in ${format_elapsed(elapsed_ns)}"
+    }
+    let bar = colorize(bar_fill, ANSI_GREEN, color_on)
+    let count_str = "${colorize("$checked", ANSI_CYAN, color_on)}/${colorize("$safe_total", ANSI_CYAN, color_on)}"
+    let rate_str = colorize("$rate", ANSI_CYAN, color_on)
+    write_stderr_raw("\r[$bar] 100% | $count_str | $rate_str cand/s | $status\n")
+}
+
+/// Progress output mode for sequential checkpointed search.
+@derive(Copy, Eq, Show)
+pub enum ProgressMode {
+    Quiet,
+    Plain,
+    Color,
+}
+
+/// Single-threaded search that writes periodic checkpoints for long-running resume.
+priv fn search_with_checkpoints(
+    info: EncryptionInfo,
+    pattern: Option<view MaskedPattern>,
+    opts: SearchOptions,
+    checkpoint_path: Option<view str>,
+    progress: ProgressMode,
+) -> SearchResult needs { std.sys.Fs, std.sys.Clock, std.sys.Stdio } fails { std.sys.IoError } {
+    let show_progress = progress != .Quiet
+    let color_on = progress == .Color
+    let end_index = resolve_end_index(pattern, opts)
+    let start_index = resolve_start_index(opts, checkpoint_path)
+    if start_index >= end_index {
+        return SearchResult {
+            password: "",
+            index: start_index,
+            checked: 0,
+            elapsed_ns: 0,
+        }
+    }
+
+    let start_time = std.sys.Clock.now()
+    let last_render = start_time
+    let interval = std.num.max(opts.checkpoint_interval, 1u64)
+    let checked: u64 = 0
+    for index in start_index..end_index {
+        let .Some(candidate) = candidate_at_space(pattern, index) else { continue }
+        checked = checked + 1
+        if show_progress {
+            let now = std.sys.Clock.now()
+            if checked == 1 || (now - last_render) >= RENDER_INTERVAL_NS {
+                render_progress_frame(checked, end_index, now - start_time, candidate_to_str(candidate), color_on)
+                last_render = now
+            }
+        }
+        if verify_user_password(
+            candidate,
+            info.o_value.view_of(),
+            info.u_value.view_of(),
+            info.permissions,
+            info.id1.view_of(),
+            info.key_length_bits,
+            info.revision,
+        ) {
+            let password = candidate_to_str(candidate)
+            let elapsed_ns = std.sys.Clock.now() - start_time
+            if show_progress {
+                finish_progress_frame(true, checked, end_index, elapsed_ns, password, color_on)
+            }
+            if checkpoint_path is .Some(path) {
+                remove_checkpoint(path)
+            }
+            return SearchResult { password, index, checked, elapsed_ns }
+        }
+        if checked % interval == 0 {
+            if checkpoint_path is .Some(path) {
+                write_checkpoint(path, index + 1)?
+            }
+        }
+    }
+    let elapsed_ns = std.sys.Clock.now() - start_time
+    if show_progress {
+        finish_progress_frame(false, checked, end_index, elapsed_ns, "", color_on)
+    }
+    if checkpoint_path is .Some(path) {
+        write_checkpoint(path, end_index)?
+    }
+    SearchResult {
+        password: "",
+        index: end_index,
+        checked,
+        elapsed_ns,
+    }
+}
