@@ -11,3 +11,8 @@
 - [x] Port `src/pdf_recovery/pattern.py` to `pattern.blood`
 - [x] Port `tests/test_pattern.py` to `pattern_tests.blood`
 - [x] Verify pattern tests pass with `blood check`, `blood test`, and `blood lint`
+
+## Phase 3: Search
+- [x] Port `src/pdf_recovery/search.py` to `search.blood` with structured concurrency (`std.tasks.for_n_unordered`) and `@derive(std.Json)` checkpointing
+- [x] Port `tests/test_search.py` to `search_tests.blood`
+- [x] Verify search tests pass with `blood check`, `blood test`, and `blood lint`
