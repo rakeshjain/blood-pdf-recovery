@@ -21,9 +21,9 @@ priv fn search_fixture_info() -> EncryptionInfo {
 
 test "exhausted when start beyond total" {
     let info = search_fixture_info()
-    provide { std.tasks.PoolTasks, std.sys.MemFs, std.sys.Clock.Fixed } {
+    provide { std.tasks.PoolTasks, std.sys.MemFs, std.sys.Clock.Fixed, std.sys.Stdio.Null } {
         let opts = SearchOptions { start_index: 1_192_704_000_000 }
-        let result = search(info, .None, opts, .None)
+        let result = search(info, .None, opts, .None, .Quiet)
         assert result.password == ""
         assert result.checked == 0
     }
@@ -38,17 +38,18 @@ test "parallel search finds known password in masked window" {
     }
     let start_index = known_idx - 25
     let end_index = known_idx + 25
-    provide { std.tasks.PoolTasks, std.sys.MemFs, std.sys.Clock.Fixed } {
+    provide { std.tasks.PoolTasks, std.sys.MemFs, std.sys.Clock.Fixed, std.sys.Stdio.Capture } {
         let opts = SearchOptions {
             start_index,
             end_index,
             num_workers: 4,
             chunk_size: 16,
         }
-        let result = search(info, .Some(mask), opts, .None)
+        let result = search(info, .Some(mask), opts, .None, .Plain)
         assert result.password == "AKHPC1856B"
         assert result.index == known_idx
         assert result.checked > 0
+        assert std.sys.Stdio.Capture.stderr_text()?.contains("FOUND:")
     }
 }
 
@@ -94,7 +95,7 @@ test "parallel search resumes from checkpoint and removes it on success" {
         return
     }
     let cp_path = checkpoint_path_for("/parallel.pdf")
-    provide { std.tasks.PoolTasks, std.sys.MemFs, std.sys.Clock.Fixed } {
+    provide { std.tasks.PoolTasks, std.sys.MemFs, std.sys.Clock.Fixed, std.sys.Stdio.Null } {
         write_checkpoint(cp_path, known_idx - 5)?
         let opts = SearchOptions {
             start_index: 0,
@@ -102,7 +103,7 @@ test "parallel search resumes from checkpoint and removes it on success" {
             num_workers: 4,
             chunk_size: 8,
         }
-        let hit = search(info, .Some(mask), opts, .Some(cp_path))
+        let hit = search(info, .Some(mask), opts, .Some(cp_path), .Quiet)
         assert hit.password == "AKHPC1856B"
         assert hit.index == known_idx
         assert hit.checked > 0

@@ -63,8 +63,21 @@ test "run_cli finds password prints it on stdout and removes checkpoint" {
         let code = run_cli(args.view_of())
         assert code == 0
         assert std.sys.Stdio.Capture.stdout_text()? == "AKHPC1856B\n"
-        assert std.sys.Stdio.Capture.stderr_text()?.contains("PASSWORD FOUND")
+        let err_out = std.sys.Stdio.Capture.stderr_text()?
+        assert err_out.contains("FOUND:")
+        assert err_out.contains("PASSWORD FOUND")
         assert !(std.sys.Fs.exists(cp) ?? true)
+    }
+}
+
+test "run_cli defaults to ignoring stale default checkpoint" {
+    provide { std.tasks.PoolTasks, std.sys.MemFs, std.sys.Clock.Fixed, std.sys.Stdio.Capture } {
+        std.sys.Fs.write("/doc.pdf", cli_fixture_pdf())?
+        write_checkpoint("/doc.pdf.checkpoint", 9_999_999)?
+        let args: Vec<str> = ["/doc.pdf", "--mask", "AKHPC185XX", "--no-color"]
+        assert run_cli(args.view_of()) == 0
+        assert std.sys.Stdio.Capture.stdout_text()? == "AKHPC1856B\n"
+        assert std.sys.Stdio.Capture.stderr_text()?.contains("FOUND:")
     }
 }
 

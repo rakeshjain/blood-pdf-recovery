@@ -151,7 +151,7 @@ pub fn parse_args(args: [str]) -> CliArgs fails { CliError } {
 }
 
 priv fn print_usage() needs { std.sys.Stdio } {
-    std.sys.Stdio.eprintln("usage: blood-pdf-recovery <pdf> [--mask MASK] [-t|--threads N] [--checkpoint PATH | --no-checkpoint] [--dramatic] [--color|--no-color]")
+    std.sys.Stdio.eprintln("usage: blood-pdf-recovery <pdf> [--mask MASK] [-t|--threads N] [--checkpoint PATH | --no-checkpoint] [--dramatic] [--color|--no-color] (defaults: no checkpoint, live progress on all threads)")
 }
 
 priv fn report_result(result: SearchResult, color_on: bool) -> u8 needs { std.sys.Stdio } {
@@ -246,9 +246,13 @@ pub fn run_cli(
 
     let cp_path_owned = match parsed.checkpoint {
         .Some(p) => p.clone(),
-        .None => checkpoint_path_for(parsed.pdf_path),
+        .None => "",
     }
-    let cp_opt: Option<view str> = if parsed.no_checkpoint { .None } else { .Some(cp_path_owned) }
+    let cp_opt: Option<view str> = if !parsed.no_checkpoint && !cp_path_owned.is_empty() {
+        .Some(cp_path_owned)
+    } else {
+        .None
+    }
     if cp_opt is .Some(path) {
         if read_checkpoint(path) is .Some(saved) {
             std.sys.Stdio.eprintln("resuming from checkpoint index $saved")
@@ -260,22 +264,13 @@ pub fn run_cli(
         .ForceOff => false,
         .Auto => std.sys.Stdio.is_tty(2),
     }
+    let progress = if color_on { ProgressMode.Color } else { ProgressMode.Plain }
     let opts = SearchOptions { num_workers: parsed.threads }
     let pattern_view: Option<view MaskedPattern> = match pattern_opt {
         .Some(m) => .Some(m),
         .None => .None,
     }
-    let result = if parsed.dramatic {
-        let progress = if color_on { ProgressMode.Color } else { ProgressMode.Plain }
-        try { search_with_checkpoints(info, pattern_view, opts, cp_opt, progress)? } catch {
-            err => {
-                std.sys.Stdio.eprintln("error: search failed: $err")
-                return 1
-            }
-        }
-    } else {
-        search(info, pattern_view, opts, cp_opt)
-    }
+    let result = search(info, pattern_view, opts, cp_opt, progress)
     report_result(result, color_on)
 }
 
