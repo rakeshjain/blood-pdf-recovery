@@ -1,0 +1,8 @@
+# Tasks: Port crypto.py and pdf.py to Blood
+
+- [x] Initialize Blood package (`package.blood`) and check `blood map --sig '*hash*'` and `blood map --sig '*crypto*'`
+- [x] Confirm `std.crypto.md5` is built in to `std`; implement RC4 module (`rc4.blood`)
+- [x] Port `src/pdf_recovery/pdf.py` to `pdf.blood` (parse `/Encrypt` dict: `/O`, `/U`, `/P`, `/ID`, revision, key length)
+- [x] Port `src/pdf_recovery/crypto.py` to `crypto.blood` (ISO 32000-1 Algorithm 2/4/5 key derivation and `/U` verification)
+- [x] Port `tests/test_crypto.py` test cases to `crypto_tests.blood` (including RFC test vectors and `pypdf`-generated encrypted PDF fixtures)
+- [x] Verify all tests pass with `blood test` and check with `blood lint`

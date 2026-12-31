@@ -1,0 +1,116 @@
+namespace blood_pdf_recovery
+
+/// Standard PDF padding string (32 bytes), ISO 32000-1 §7.6.
+pub const PADDING: [u8; 32] = [
+    0x28u8, 0xbfu8, 0x4eu8, 0x5eu8, 0x4eu8, 0x75u8, 0x8au8, 0x41u8,
+    0x64u8, 0x00u8, 0x4eu8, 0x56u8, 0xffu8, 0xfau8, 0x01u8, 0x08u8,
+    0x2eu8, 0x2eu8, 0x00u8, 0xb6u8, 0xd0u8, 0x68u8, 0x3eu8, 0x80u8,
+    0x2fu8, 0x0cu8, 0xa9u8, 0xfeu8, 0x64u8, 0x53u8, 0x69u8, 0x7au8,
+]
+
+/// Errors raised by invalid Standard Security Handler inputs.
+@derive(Copy, Eq, Show)
+pub enum CryptoError {
+    InvalidKeyLength { bits: u64 },
+    EmptyKey,
+}
+
+/// Pad or truncate `data` to exactly 32 bytes with the PDF padding string.
+pub fn pad_to_32(data: [u8]) -> [u8; 32] {
+    let out: [u8; 32] = [0u8; 32]
+    let copy_len = std.num.min(data.len(), 32u64)
+    for i in 0..copy_len {
+        out[i] = data[i]
+    }
+    for i in copy_len..32u64 {
+        out[i] = PADDING[i - copy_len]
+    }
+    out
+}
+
+/// Derive the PDF encryption key for a candidate user password (ISO 32000-1 Algorithm 2).
+///
+/// For `revision >= 3`, re-hashes the first `key_length_bits / 8` bytes 50 additional times.
+pub fn derive_key(
+    candidate: [u8],
+    o_value: [u8],
+    permissions: i64,
+    id1: [u8],
+    key_length_bits: u64,
+    revision: u64,
+) -> Vec<u8> fails { CryptoError } {
+    if key_length_bits < 8 || key_length_bits > 128 || key_length_bits % 8 != 0 {
+        fail CryptoError.InvalidKeyLength { bits: key_length_bits }
+    }
+    let key_length = key_length_bits / 8
+    let padded = pad_to_32(candidate)
+    let input = std.bytes.Bytes.new()
+    input.push_bytes(padded)
+    input.push_bytes(o_value)
+    input.push_u32_le((permissions & 0xFFFFFFFFi64).to_u32())
+    input.push_bytes(id1)
+    let digest = std.crypto.md5(input.view_of())
+    if revision >= 3 {
+        for _ in 0..50u64 {
+            digest = std.crypto.md5(digest[0..key_length])
+        }
+    }
+    digest[0..key_length].to_vec()
+}
+
+/// Compute the expected `/U` value from an encryption key (ISO 32000-1 Algorithms 4 and 5).
+///
+/// - `revision <= 2` (Algorithm 4): `RC4(key, PADDING)`
+/// - `revision >= 3` (Algorithm 5): `MD5(PADDING || id1)` encrypted with `key`, then 19 rounds
+///   with `key XOR i` for `i = 1..=19`, padded to 32 bytes.
+pub fn compute_user_password_value(
+    key: [u8],
+    revision: u64,
+    id1: [u8],
+) -> Vec<u8> fails { CryptoError } {
+    if key.len() == 0 {
+        fail CryptoError.EmptyKey
+    }
+    if revision <= 2 {
+        return rc4(key, PADDING)
+    }
+    let input = std.bytes.Bytes.new()
+    input.push_bytes(PADDING)
+    input.push_bytes(id1)
+    let u_hash = std.crypto.md5(input.view_of())
+    let u_expected = rc4(key, u_hash)
+    for round in 1..20u64 {
+        let round_key: Vec<u8> = Vec.with_capacity(key.len())
+        let mask = round.to_u8()
+        for byte in key {
+            round_key.push(byte ^ mask)
+        }
+        u_expected = rc4(round_key.view_of(), u_expected.view_of())
+    }
+    pad_to_32(u_expected.view_of()).to_vec()
+}
+
+/// Return `true` iff `candidate` matches the stored `/U` value for the given PDF parameters.
+pub fn verify_user_password(
+    candidate: [u8],
+    o_value: [u8],
+    u_value: [u8],
+    permissions: i64,
+    id1: [u8],
+    key_length_bits: u64,
+    revision: u64,
+) -> bool {
+    let u_expected = try {
+        let key = derive_key(candidate, o_value, permissions, id1, key_length_bits, revision)?
+        compute_user_password_value(key.view_of(), revision, id1)?
+    } catch {
+        CryptoError.InvalidKeyLength { .. } | CryptoError.EmptyKey => return false
+    }
+    if revision >= 3 {
+        if u_value.len() < 16 || u_expected.len() < 16 {
+            return false
+        }
+        return u_expected.view_of()[0..16] == u_value[0..16]
+    }
+    u_expected.view_of() == u_value
+}

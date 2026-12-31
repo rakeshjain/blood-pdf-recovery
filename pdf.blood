@@ -1,0 +1,558 @@
+namespace blood_pdf_recovery
+
+/// Parsed PDF Standard Security Handler encryption parameters.
+@derive(Eq, Show)
+pub struct EncryptionInfo {
+    pub o_value: Vec<u8>,
+    pub u_value: Vec<u8>,
+    pub permissions: i64,
+    pub id1: Vec<u8>,
+    pub key_length_bits: u64,
+    pub revision: u64,
+}
+
+/// Errors produced when reading or parsing a PDF `/Encrypt` dictionary.
+@derive(Eq, Show)
+pub enum PdfError {
+    NotEncrypted,
+    MissingTrailer,
+    MissingEncryptObject,
+    UnsupportedFilter,
+    MissingField { name: str },
+    Malformed { detail: str },
+}
+
+priv const BYTE_NUL: u8 = 0
+priv const BYTE_BS: u8 = 8
+priv const BYTE_TAB: u8 = 9
+priv const BYTE_LF: u8 = 10
+priv const BYTE_FF: u8 = 12
+priv const BYTE_CR: u8 = 13
+priv const BYTE_SPACE: u8 = 32
+priv const BYTE_PERCENT: u8 = 37
+priv const BYTE_LPAREN: u8 = 40
+priv const BYTE_RPAREN: u8 = 41
+priv const BYTE_PLUS: u8 = 43
+priv const BYTE_MINUS: u8 = 45
+priv const BYTE_SLASH: u8 = 47
+priv const BYTE_ZERO: u8 = 48
+priv const BYTE_SEVEN: u8 = 55
+priv const BYTE_NINE: u8 = 57
+priv const BYTE_LT: u8 = 60
+priv const BYTE_GT: u8 = 62
+priv const BYTE_UPPER_R: u8 = 82
+priv const BYTE_LBRACKET: u8 = 91
+priv const BYTE_BACKSLASH: u8 = 92
+priv const BYTE_RBRACKET: u8 = 93
+priv const BYTE_LOWER_B: u8 = 98
+priv const BYTE_LOWER_F: u8 = 102
+priv const BYTE_LOWER_N: u8 = 110
+priv const BYTE_LOWER_R: u8 = 114
+priv const BYTE_LOWER_T: u8 = 116
+priv const BYTE_LBRACE: u8 = 123
+priv const BYTE_RBRACE: u8 = 125
+
+priv fn is_pdf_whitespace(byte: u8) -> bool {
+    byte == BYTE_NUL || byte == BYTE_TAB || byte == BYTE_LF
+        || byte == BYTE_FF || byte == BYTE_CR || byte == BYTE_SPACE
+}
+
+priv fn is_pdf_delimiter(byte: u8) -> bool {
+    byte == BYTE_LPAREN || byte == BYTE_RPAREN || byte == BYTE_LT || byte == BYTE_GT
+        || byte == BYTE_LBRACKET || byte == BYTE_RBRACKET || byte == BYTE_LBRACE || byte == BYTE_RBRACE
+        || byte == BYTE_SLASH || byte == BYTE_PERCENT
+}
+
+priv fn is_token_boundary(byte: u8) -> bool {
+    is_pdf_whitespace(byte) || is_pdf_delimiter(byte)
+}
+
+priv fn skip_ws_and_comments(data: [u8], start: u64) -> u64 {
+    loop (pos: u64 = start) {
+        if pos >= data.len() { break pos }
+        let byte = data[pos]
+        if is_pdf_whitespace(byte) {
+            continue(pos + 1)
+        }
+        if byte == BYTE_PERCENT {
+            let next = loop (cursor: u64 = pos + 1) {
+                if cursor >= data.len() { break cursor }
+                if data[cursor] == BYTE_LF || data[cursor] == BYTE_CR { break cursor + 1 }
+                continue(cursor + 1)
+            }
+            continue(next)
+        }
+        break pos
+    }
+}
+
+priv fn is_octal_digit(byte: u8) -> bool {
+    byte >= BYTE_ZERO && byte <= BYTE_SEVEN
+}
+
+priv fn skip_literal_string(data: [u8], start: u64) -> u64 fails { PdfError } {
+    loop (pos: u64 = start + 1, depth: u64 = 1) {
+        if pos >= data.len() {
+            fail PdfError.Malformed { detail: "unterminated literal string" }
+        }
+        let byte = data[pos]
+        if byte == BYTE_BACKSLASH {
+            if pos + 1 >= data.len() {
+                fail PdfError.Malformed { detail: "dangling escape in literal string" }
+            }
+            continue(pos + 2, depth)
+        }
+        if byte == BYTE_LPAREN {
+            continue(pos + 1, depth + 1)
+        }
+        if byte == BYTE_RPAREN {
+            if depth == 1 { break pos + 1 }
+            continue(pos + 1, depth - 1)
+        }
+        continue(pos + 1, depth)
+    }
+}
+
+priv fn skip_hex_string(data: [u8], start: u64) -> u64 fails { PdfError } {
+    loop (pos: u64 = start + 1) {
+        if pos >= data.len() {
+            fail PdfError.Malformed { detail: "unterminated hex string" }
+        }
+        if data[pos] == BYTE_GT { break pos + 1 }
+        continue(pos + 1)
+    }
+}
+
+priv fn find_dict_end(data: [u8], start: u64) -> u64 fails { PdfError } {
+    if start + 1 >= data.len() || data[start] != BYTE_LT || data[start + 1] != BYTE_LT {
+        fail PdfError.Malformed { detail: "expected dictionary opening <<" }
+    }
+    loop (pos: u64 = start + 2, depth: u64 = 1) {
+        if pos >= data.len() {
+            fail PdfError.Malformed { detail: "unterminated dictionary" }
+        }
+        let byte = data[pos]
+        if byte == BYTE_PERCENT {
+            continue(skip_ws_and_comments(data, pos), depth)
+        }
+        if byte == BYTE_LPAREN {
+            continue(skip_literal_string(data, pos)?, depth)
+        }
+        if byte == BYTE_LT {
+            if pos + 1 < data.len() && data[pos + 1] == BYTE_LT {
+                continue(pos + 2, depth + 1)
+            }
+            continue(skip_hex_string(data, pos)?, depth)
+        }
+        if byte == BYTE_GT && pos + 1 < data.len() && data[pos + 1] == BYTE_GT {
+            if depth == 1 { break pos + 2 }
+            continue(pos + 2, depth - 1)
+        }
+        continue(pos + 1, depth)
+    }
+}
+
+priv fn skip_array(data: [u8], start: u64) -> u64 fails { PdfError } {
+    loop (pos: u64 = start + 1, depth: u64 = 1) {
+        if pos >= data.len() {
+            fail PdfError.Malformed { detail: "unterminated array" }
+        }
+        let byte = data[pos]
+        if byte == BYTE_PERCENT {
+            continue(skip_ws_and_comments(data, pos), depth)
+        }
+        if byte == BYTE_LPAREN {
+            continue(skip_literal_string(data, pos)?, depth)
+        }
+        if byte == BYTE_LT {
+            if pos + 1 < data.len() && data[pos + 1] == BYTE_LT {
+                continue(find_dict_end(data, pos)?, depth)
+            }
+            continue(skip_hex_string(data, pos)?, depth)
+        }
+        if byte == BYTE_LBRACKET {
+            continue(pos + 1, depth + 1)
+        }
+        if byte == BYTE_RBRACKET {
+            if depth == 1 { break pos + 1 }
+            continue(pos + 1, depth - 1)
+        }
+        continue(pos + 1, depth)
+    }
+}
+
+priv fn match_name_at(dict: [u8], pos: u64, key: [u8]) -> Option<u64> {
+    if pos >= dict.len() || dict[pos] != BYTE_SLASH { return .None }
+    let name_start = pos + 1
+    let name_end = name_start + key.len()
+    if name_end > dict.len() { return .None }
+    for idx in 0..key.len() {
+        if dict[name_start + idx] != key[idx] { return .None }
+    }
+    if name_end < dict.len() && !is_token_boundary(dict[name_end]) {
+        return .None
+    }
+    .Some(name_end)
+}
+
+priv fn skip_pdf_object(data: [u8], pos: u64) -> u64 fails { PdfError } {
+    let byte = data[pos]
+    if byte == BYTE_PERCENT { return skip_ws_and_comments(data, pos) }
+    if byte == BYTE_LPAREN { return skip_literal_string(data, pos)? }
+    if byte == BYTE_LBRACKET { return skip_array(data, pos)? }
+    if byte == BYTE_LT {
+        if pos + 1 < data.len() && data[pos + 1] == BYTE_LT {
+            return find_dict_end(data, pos)?
+        }
+        return skip_hex_string(data, pos)?
+    }
+    pos + 1
+}
+
+/// Find the byte offset of the value associated with top-level `/key` inside a `<< ... >>` dict.
+priv fn find_dict_value(dict: [u8], key: [u8]) -> Option<u64> fails { PdfError } {
+    if dict.len() < 4 || dict[0] != BYTE_LT || dict[1] != BYTE_LT {
+        fail PdfError.Malformed { detail: "invalid dictionary slice" }
+    }
+    let limit = dict.len() - 2
+    loop (pos: u64 = 2) {
+        let cur = skip_ws_and_comments(dict, pos)
+        if cur >= limit { break .None }
+        if dict[cur] == BYTE_SLASH {
+            if match_name_at(dict, cur, key) is .Some(after_name) {
+                break .Some(skip_ws_and_comments(dict, after_name))
+            }
+            continue(cur + 1)
+        }
+        continue(skip_pdf_object(dict, cur)?)
+    }
+}
+
+priv fn parse_hex_string(data: [u8], start: u64) -> (Vec<u8>, u64) fails { PdfError } {
+    let out: Vec<u8> = []
+    let pos = start + 1
+    let have_high = false
+    let high_nibble: u8 = 0
+    let end_pos = loop (cursor: u64 = pos) {
+        if cursor >= data.len() {
+            fail PdfError.Malformed { detail: "unterminated hex string" }
+        }
+        let byte = data[cursor]
+        if byte == BYTE_GT {
+            if have_high {
+                out.push(high_nibble << 4)
+            }
+            break cursor + 1
+        }
+        if is_pdf_whitespace(byte) {
+            continue(cursor + 1)
+        }
+        let .Some(nibble) = std.enc.hex_nibble(byte) else {
+            fail PdfError.Malformed { detail: "invalid hex digit in PDF string" }
+        }
+        if have_high {
+            out.push((high_nibble << 4) | nibble)
+            have_high = false
+        } else {
+            high_nibble = nibble
+            have_high = true
+        }
+        continue(cursor + 1)
+    }
+    (out, end_pos)
+}
+
+priv fn parse_octal_escape(data: [u8], pos: u64) -> (u8, u64) {
+    let value: u64 = (data[pos] - BYTE_ZERO).to_u64()
+    let next = pos + 1
+    if next < data.len() && is_octal_digit(data[next]) {
+        value = value * 8 + (data[next] - BYTE_ZERO).to_u64()
+        next = next + 1
+        if next < data.len() && is_octal_digit(data[next]) {
+            value = value * 8 + (data[next] - BYTE_ZERO).to_u64()
+            next = next + 1
+        }
+    }
+    ((value & 0xFF).to_u8(), next)
+}
+
+priv fn parse_escape_seq(data: [u8], pos: u64, mut out: Vec<u8>) -> u64 fails { PdfError } {
+    if pos >= data.len() {
+        fail PdfError.Malformed { detail: "dangling backslash in literal string" }
+    }
+    let esc = data[pos]
+    if esc == BYTE_LOWER_N { out.push(BYTE_LF); return pos + 1 }
+    if esc == BYTE_LOWER_R { out.push(BYTE_CR); return pos + 1 }
+    if esc == BYTE_LOWER_T { out.push(BYTE_TAB); return pos + 1 }
+    if esc == BYTE_LOWER_B { out.push(BYTE_BS); return pos + 1 }
+    if esc == BYTE_LOWER_F { out.push(BYTE_FF); return pos + 1 }
+    if esc == BYTE_LPAREN || esc == BYTE_RPAREN || esc == BYTE_BACKSLASH { out.push(esc); return pos + 1 }
+    if esc == BYTE_LF { return pos + 1 }
+    if esc == BYTE_CR {
+        if pos + 1 < data.len() && data[pos + 1] == BYTE_LF { return pos + 2 }
+        return pos + 1
+    }
+    if is_octal_digit(esc) {
+        let (byte_val, next) = parse_octal_escape(data, pos)
+        out.push(byte_val)
+        return next
+    }
+    out.push(esc)
+    pos + 1
+}
+
+priv fn parse_literal_string(data: [u8], start: u64) -> (Vec<u8>, u64) fails { PdfError } {
+    let out: Vec<u8> = []
+    let end_pos = loop (pos: u64 = start + 1, depth: u64 = 1) {
+        if pos >= data.len() {
+            fail PdfError.Malformed { detail: "unterminated literal string" }
+        }
+        let byte = data[pos]
+        if byte == BYTE_BACKSLASH {
+            let next = parse_escape_seq(data, pos + 1, mut out)?
+            continue(next, depth)
+        }
+        if byte == BYTE_CR {
+            out.push(BYTE_LF)
+            if pos + 1 < data.len() && data[pos + 1] == BYTE_LF { continue(pos + 2, depth) }
+            continue(pos + 1, depth)
+        }
+        if byte == BYTE_LPAREN {
+            out.push(byte)
+            continue(pos + 1, depth + 1)
+        }
+        if byte == BYTE_RPAREN {
+            if depth == 1 { break pos + 1 }
+            out.push(byte)
+            continue(pos + 1, depth - 1)
+        }
+        out.push(byte)
+        continue(pos + 1, depth)
+    }
+    (out, end_pos)
+}
+
+priv fn parse_pdf_string(data: [u8], start: u64) -> (Vec<u8>, u64) fails { PdfError } {
+    let pos = skip_ws_and_comments(data, start)
+    if pos >= data.len() {
+        fail PdfError.Malformed { detail: "expected PDF string" }
+    }
+    if data[pos] == BYTE_LT { return parse_hex_string(data, pos)? }
+    if data[pos] == BYTE_LPAREN { return parse_literal_string(data, pos)? }
+    fail PdfError.Malformed { detail: "expected hex or literal PDF string" }
+}
+
+priv fn parse_name_bytes(data: [u8], start: u64) -> (Vec<u8>, u64) fails { PdfError } {
+    let pos = skip_ws_and_comments(data, start)
+    if pos >= data.len() || data[pos] != BYTE_SLASH {
+        fail PdfError.Malformed { detail: "expected PDF name" }
+    }
+    let out: Vec<u8> = []
+    let end_pos = loop (cursor: u64 = pos + 1) {
+        if cursor >= data.len() || is_token_boundary(data[cursor]) { break cursor }
+        out.push(data[cursor])
+        continue(cursor + 1)
+    }
+    (out, end_pos)
+}
+
+priv fn parse_int(data: [u8], start: u64) -> (i64, u64) fails { PdfError } {
+    let pos = skip_ws_and_comments(data, start)
+    if pos >= data.len() {
+        fail PdfError.Malformed { detail: "expected integer" }
+    }
+    let negative = false
+    if data[pos] == BYTE_MINUS {
+        negative = true
+        pos = pos + 1
+    } else if data[pos] == BYTE_PLUS {
+        pos = pos + 1
+    }
+    let start_digits = pos
+    let (acc, end_pos) = loop (cursor: u64 = pos, total: i64 = 0) {
+        if cursor >= data.len() { break (total, cursor) }
+        let byte = data[cursor]
+        if byte < BYTE_ZERO || byte > BYTE_NINE { break (total, cursor) }
+        let digit = (byte - BYTE_ZERO).to_i64()
+        let next_total = if negative {
+            total * 10 - digit
+        } else {
+            total * 10 + digit
+        }
+        continue(cursor + 1, next_total)
+    }
+    if end_pos == start_digits {
+        fail PdfError.Malformed { detail: "expected integer digits" }
+    }
+    (acc, end_pos)
+}
+
+priv fn parse_uint(data: [u8], start: u64) -> Option<(u64, u64)> {
+    let pos = skip_ws_and_comments(data, start)
+    let start_digits = pos
+    let (acc, end_pos) = loop (cursor: u64 = pos, total: u64 = 0) {
+        if cursor >= data.len() { break (total, cursor) }
+        let byte = data[cursor]
+        if byte < BYTE_ZERO || byte > BYTE_NINE { break (total, cursor) }
+        continue(cursor + 1, total * 10 + (byte - BYTE_ZERO).to_u64())
+    }
+    if end_pos == start_digits { return .None }
+    .Some((acc, end_pos))
+}
+
+priv fn parse_indirect_ref(data: [u8], start: u64) -> Option<(u64, u64)> {
+    let .Some((obj_num, after_obj)) = parse_uint(data, start) else { return .None }
+    let .Some((gen_num, after_gen)) = parse_uint(data, after_obj) else { return .None }
+    let r_pos = skip_ws_and_comments(data, after_gen)
+    if r_pos >= data.len() || data[r_pos] != BYTE_UPPER_R { return .None }
+    if r_pos + 1 < data.len() && !is_token_boundary(data[r_pos + 1]) { return .None }
+    .Some((obj_num, gen_num))
+}
+
+priv fn matches_keyword_at(data: [u8], pos: u64, keyword: [u8]) -> bool {
+    if pos + keyword.len() > data.len() { return false }
+    if pos > 0 && !is_token_boundary(data[pos - 1]) { return false }
+    for idx in 0..keyword.len() {
+        if data[pos + idx] != keyword[idx] { return false }
+    }
+    let after = pos + keyword.len()
+    after >= data.len() || is_token_boundary(data[after])
+}
+
+priv fn find_last_trailer_dict(data: [u8]) -> Option<[u8]> fails { PdfError } {
+    let keyword = std.bytes.of_str("trailer")
+    if data.len() < keyword.len() { return .None }
+    let best: Option<[u8]> = .None
+    let limit = data.len() - keyword.len()
+    for pos in 0..=limit {
+        if matches_keyword_at(data, pos, keyword.view_of()) {
+            let dict_pos = skip_ws_and_comments(data, pos + keyword.len())
+            if dict_pos + 1 < data.len() && data[dict_pos] == BYTE_LT && data[dict_pos + 1] == BYTE_LT {
+                let dict_end = find_dict_end(data, dict_pos)?
+                best = .Some(data[dict_pos..dict_end])
+            }
+        }
+    }
+    best
+}
+
+priv fn find_object_dict(data: [u8], target_obj: u64, target_gen: u64) -> Option<[u8]> fails { PdfError } {
+    let obj_kw = std.bytes.of_str("obj")
+    if data.len() < obj_kw.len() { return .None }
+    let found: Option<[u8]> = .None
+    let pos: u64 = 0
+    while pos + obj_kw.len() <= data.len() {
+        if pos == 0 || is_token_boundary(data[pos - 1]) {
+            if parse_uint(data, pos) is .Some((obj_num, after_obj)) {
+                if obj_num == target_obj {
+                    if parse_uint(data, after_obj) is .Some((gen_num, after_gen)) {
+                        let kw_pos = skip_ws_and_comments(data, after_gen)
+                        if gen_num == target_gen && matches_keyword_at(data, kw_pos, obj_kw.view_of()) {
+                            let dict_pos = skip_ws_and_comments(data, kw_pos + obj_kw.len())
+                            if dict_pos + 1 < data.len() && data[dict_pos] == BYTE_LT && data[dict_pos + 1] == BYTE_LT {
+                                let dict_end = find_dict_end(data, dict_pos)?
+                                found = .Some(data[dict_pos..dict_end])
+                            }
+                        }
+                    }
+                }
+            }
+        }
+        pos = pos + 1
+    }
+    found
+}
+
+priv fn resolve_encrypt_dict(data: [u8], trailer: [u8]) -> [u8] fails { PdfError } {
+    let .Some(enc_pos) = find_dict_value(trailer, std.bytes.of_str("Encrypt").view_of())? else {
+        fail PdfError.NotEncrypted
+    }
+    if enc_pos + 1 < trailer.len() && trailer[enc_pos] == BYTE_LT && trailer[enc_pos + 1] == BYTE_LT {
+        let enc_end = find_dict_end(trailer, enc_pos)?
+        return trailer[enc_pos..enc_end]
+    }
+    let .Some((obj_num, gen_num)) = parse_indirect_ref(trailer, enc_pos) else {
+        fail PdfError.Malformed { detail: "invalid /Encrypt entry in trailer" }
+    }
+    let .Some(enc_dict) = find_object_dict(data, obj_num, gen_num)? else {
+        fail PdfError.MissingEncryptObject
+    }
+    enc_dict
+}
+
+priv fn parse_id1(trailer: [u8]) -> Vec<u8> fails { PdfError } {
+    let .Some(id_pos) = find_dict_value(trailer, std.bytes.of_str("ID").view_of())? else {
+        fail PdfError.MissingField { name: "/ID" }
+    }
+    if id_pos >= trailer.len() || trailer[id_pos] != BYTE_LBRACKET {
+        fail PdfError.Malformed { detail: "/ID must be an array" }
+    }
+    let (id1, _) = parse_pdf_string(trailer, id_pos + 1)?
+    id1
+}
+
+priv fn parse_filter_standard(enc_dict: [u8]) fails { PdfError } {
+    let .Some(filter_pos) = find_dict_value(enc_dict, std.bytes.of_str("Filter").view_of())? else {
+        fail PdfError.MissingField { name: "/Filter" }
+    }
+    let (filter_name, _) = parse_name_bytes(enc_dict, filter_pos)?
+    let standard = std.bytes.of_str("Standard")
+    if filter_name.view_of() != standard.view_of() {
+        fail PdfError.UnsupportedFilter
+    }
+}
+
+priv fn parse_required_string(dict: [u8], key: str) -> Vec<u8> fails { PdfError } {
+    let .Some(pos) = find_dict_value(dict, std.bytes.of_str(key).view_of())? else {
+        fail PdfError.MissingField { name: key.clone() }
+    }
+    let (value, _) = parse_pdf_string(dict, pos)?
+    value
+}
+
+priv fn parse_required_int(dict: [u8], key: str) -> i64 fails { PdfError } {
+    let .Some(pos) = find_dict_value(dict, std.bytes.of_str(key).view_of())? else {
+        fail PdfError.MissingField { name: key.clone() }
+    }
+    let (value, _) = parse_int(dict, pos)?
+    value
+}
+
+/// Parse the `/Encrypt` dictionary and trailer `/ID[0]` from raw PDF bytes.
+pub fn parse_encryption_dict(data: [u8]) -> EncryptionInfo fails { PdfError } {
+    let .Some(trailer) = find_last_trailer_dict(data)? else {
+        fail PdfError.MissingTrailer
+    }
+    let enc_dict = resolve_encrypt_dict(data, trailer)?
+    parse_filter_standard(enc_dict)?
+    let o_value = parse_required_string(enc_dict, "O")?
+    let u_value = parse_required_string(enc_dict, "U")?
+    let permissions = parse_required_int(enc_dict, "P")?
+    let revision_raw = parse_required_int(enc_dict, "R")?
+    if revision_raw < 0 {
+        fail PdfError.Malformed { detail: "/R must be non-negative" }
+    }
+    let key_length_bits: u64 = 40
+    if find_dict_value(enc_dict, std.bytes.of_str("Length").view_of())? is .Some(len_pos) {
+        let (len_raw, _) = parse_int(enc_dict, len_pos)?
+        if len_raw <= 0 {
+            fail PdfError.Malformed { detail: "/Length must be positive" }
+        }
+        key_length_bits = len_raw.to_u64()
+    }
+    let id1 = parse_id1(trailer)?
+    EncryptionInfo {
+        o_value,
+        u_value,
+        permissions,
+        id1,
+        key_length_bits,
+        revision: revision_raw.to_u64(),
+    }
+}
+
+/// Read a PDF file from disk and extract its `/Encrypt` dictionary parameters.
+pub fn read_encryption_dict(path: str) -> EncryptionInfo needs { std.sys.Fs } fails { PdfError, std.sys.IoError } {
+    let data = std.sys.Fs.read(path)?
+    parse_encryption_dict(data.view_of())?
+}
