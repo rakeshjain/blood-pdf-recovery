@@ -232,13 +232,120 @@ pub fn search(
     }
 }
 
+priv const ANSI_RESET: str = "\x1b[0m"
+priv const ANSI_BOLD: str = "\x1b[1m"
+priv const ANSI_GREEN: str = "\x1b[32m"
+priv const ANSI_YELLOW: str = "\x1b[33m"
+priv const ANSI_MAGENTA: str = "\x1b[35m"
+priv const ANSI_CYAN: str = "\x1b[36m"
+priv const ANSI_WHITE_BOLD: str = "\x1b[37;1m"
+priv const ANSI_BRIGHT_GREEN_BOLD: str = "\x1b[92;1m"
+priv const ANSI_BRIGHT_RED: str = "\x1b[91m"
+
+priv const BAR_WIDTH: u64 = 44
+priv const RENDER_INTERVAL_NS: u64 = 16_666_667
+
+/// Wrap `text` in an ANSI escape code when color output is enabled.
+pub fn colorize(text: str, code: str, enabled: bool) -> str {
+    if !enabled {
+        return text.clone()
+    }
+    "${code}${text}${ANSI_RESET}"
+}
+
+/// Format an elapsed duration in nanoseconds as `Xs.mmms` or `XmSS.mmms`.
+pub fn format_elapsed(elapsed_ns: u64) -> str {
+    let total_ms = elapsed_ns / 1_000_000
+    let minutes = total_ms / 60_000
+    let secs = (total_ms % 60_000) / 1000
+    let millis = total_ms % 1000
+    let ms_pad = if millis < 10 {
+        "00$millis"
+    } else if millis < 100 {
+        "0$millis"
+    } else {
+        "$millis"
+    }
+    if minutes > 0 {
+        let sec_pad = if secs < 10 { "0$secs" } else { "$secs" }
+        return "${minutes}m${sec_pad}.${ms_pad}s"
+    }
+    "${secs}.${ms_pad}s"
+}
+
+priv fn write_stderr_raw(text: str) needs { std.sys.Stdio } {
+    try { std.sys.Stdio.write_err_bytes(std.bytes.of_str(text).view_of())? } catch {
+        std.sys.IoError { .. } => return
+    }
+}
+
+priv fn render_progress_frame(
+    checked: u64,
+    total: u64,
+    elapsed_ns: u64,
+    current: str,
+    color_on: bool,
+) needs { std.sys.Stdio } {
+    let safe_total = std.num.max(total, 1u64)
+    let percent = std.num.min(100u64, (checked * 100) / safe_total)
+    let filled = (BAR_WIDTH * percent) / 100
+    let bar_fill = ""
+    for _ in 0..filled { bar_fill.push("#") }
+    let bar_rest = ""
+    for _ in filled..BAR_WIDTH { bar_rest.push("-") }
+    let elapsed_ms = elapsed_ns / 1_000_000
+    let rate = if elapsed_ms > 0 { (checked * 1000) / elapsed_ms } else { 0u64 }
+    let bar = "${colorize(bar_fill, ANSI_GREEN, color_on)}$bar_rest"
+    let pct_str = colorize("${percent}%", ANSI_YELLOW, color_on)
+    let count_str = "${colorize("$checked", ANSI_CYAN, color_on)}/${colorize("$safe_total", ANSI_CYAN, color_on)}"
+    let rate_str = colorize("$rate", ANSI_CYAN, color_on)
+    let time_str = colorize(format_elapsed(elapsed_ns), ANSI_MAGENTA, color_on)
+    let cand_str = colorize(current, ANSI_WHITE_BOLD, color_on)
+    write_stderr_raw("\r[$bar] $pct_str | $count_str | $rate_str cand/s | $time_str | trying: $cand_str")
+}
+
+priv fn finish_progress_frame(
+    found: bool,
+    checked: u64,
+    total: u64,
+    elapsed_ns: u64,
+    password: str,
+    color_on: bool,
+) needs { std.sys.Stdio } {
+    let safe_total = std.num.max(total, 1u64)
+    let bar_fill = ""
+    for _ in 0..BAR_WIDTH { bar_fill.push("#") }
+    let elapsed_ms = elapsed_ns / 1_000_000
+    let rate = if elapsed_ms > 0 { (checked * 1000) / elapsed_ms } else { 0u64 }
+    let status = if found {
+        "${colorize("FOUND:", ANSI_BRIGHT_GREEN_BOLD, color_on)} $password in ${format_elapsed(elapsed_ns)}"
+    } else {
+        "${colorize("exhausted", ANSI_BRIGHT_RED, color_on)} in ${format_elapsed(elapsed_ns)}"
+    }
+    let bar = colorize(bar_fill, ANSI_GREEN, color_on)
+    let count_str = "${colorize("$checked", ANSI_CYAN, color_on)}/${colorize("$safe_total", ANSI_CYAN, color_on)}"
+    let rate_str = colorize("$rate", ANSI_CYAN, color_on)
+    write_stderr_raw("\r[$bar] 100% | $count_str | $rate_str cand/s | $status\n")
+}
+
+/// Progress output mode for sequential checkpointed search.
+@derive(Copy, Eq, Show)
+pub enum ProgressMode {
+    Quiet,
+    Plain,
+    Color,
+}
+
 /// Single-threaded search that writes periodic checkpoints for long-running resume.
 pub fn search_with_checkpoints(
     info: EncryptionInfo,
     pattern: Option<view MaskedPattern>,
     opts: SearchOptions,
     checkpoint_path: Option<view str>,
-) -> SearchResult needs { std.sys.Fs, std.sys.Clock } fails { std.sys.IoError } {
+    progress: ProgressMode,
+) -> SearchResult needs { std.sys.Fs, std.sys.Clock, std.sys.Stdio } fails { std.sys.IoError } {
+    let show_progress = progress != .Quiet
+    let color_on = progress == .Color
     let end_index = resolve_end_index(pattern, opts)
     let start_index = resolve_start_index(opts, checkpoint_path)
     if start_index >= end_index {
@@ -251,11 +358,19 @@ pub fn search_with_checkpoints(
     }
 
     let start_time = std.sys.Clock.now()
+    let last_render = start_time
     let interval = std.num.max(opts.checkpoint_interval, 1u64)
     let checked: u64 = 0
     for index in start_index..end_index {
         let .Some(candidate) = candidate_at_space(pattern, index) else { continue }
         checked = checked + 1
+        if show_progress {
+            let now = std.sys.Clock.now()
+            if checked == 1 || (now - last_render) >= RENDER_INTERVAL_NS {
+                render_progress_frame(checked, end_index, now - start_time, candidate_to_str(candidate), color_on)
+                last_render = now
+            }
+        }
         if verify_user_password(
             candidate,
             info.o_value.view_of(),
@@ -265,21 +380,25 @@ pub fn search_with_checkpoints(
             info.key_length_bits,
             info.revision,
         ) {
+            let password = candidate_to_str(candidate)
+            let elapsed_ns = std.sys.Clock.now() - start_time
+            if show_progress {
+                finish_progress_frame(true, checked, end_index, elapsed_ns, password, color_on)
+            }
             if checkpoint_path is .Some(path) {
                 remove_checkpoint(path)
             }
-            return SearchResult {
-                password: candidate_to_str(candidate),
-                index,
-                checked,
-                elapsed_ns: std.sys.Clock.now() - start_time,
-            }
+            return SearchResult { password, index, checked, elapsed_ns }
         }
         if checked % interval == 0 {
             if checkpoint_path is .Some(path) {
                 write_checkpoint(path, index + 1)?
             }
         }
+    }
+    let elapsed_ns = std.sys.Clock.now() - start_time
+    if show_progress {
+        finish_progress_frame(false, checked, end_index, elapsed_ns, "", color_on)
     }
     if checkpoint_path is .Some(path) {
         write_checkpoint(path, end_index)?
@@ -288,6 +407,6 @@ pub fn search_with_checkpoints(
         password: "",
         index: end_index,
         checked,
-        elapsed_ns: std.sys.Clock.now() - start_time,
+        elapsed_ns,
     }
 }

@@ -70,15 +70,15 @@ test "mask roundtrip and contains" {
             assert false
             return
         }
-        let .Some(back) = mask.index_of(candidate) else {
+        let .Some(back) = mask_index_of(mask, candidate) else {
             assert false
             return
         }
         assert back == idx
     }
     assert mask.candidate_at(mask.len()).is_none()
-    assert mask.contains(std.bytes.of_str("AKHPC1856B").view_of())
-    assert !mask.contains(std.bytes.of_str("AKHPC1857B").view_of())
+    assert mask_index_of(mask, std.bytes.of_str("AKHPC1856B").view_of()).is_some()
+    assert mask_index_of(mask, std.bytes.of_str("AKHPC1857B").view_of()).is_none()
 }
 
 test "mask rejects invalid char and invalid length" {

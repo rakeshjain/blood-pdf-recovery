@@ -16,3 +16,9 @@
 - [x] Port `src/pdf_recovery/search.py` to `search.blood` with structured concurrency (`std.tasks.for_n_unordered`) and `@derive(std.Json)` checkpointing
 - [x] Port `tests/test_search.py` to `search_tests.blood`
 - [x] Verify search tests pass with `blood check`, `blood test`, and `blood lint`
+
+## Phase 4: CLI
+- [x] Port `src/pdf_recovery/cli.py` to `cli.blood` with `pub fn main()` and full flag support
+- [x] Set `entry: "blood_pdf_recovery.main"` in `package.blood`
+- [x] Add `cli_tests.blood` covering flag parsing, stdout/stderr contract, exit codes, and checkpoint removal
+- [x] Pass `blood check`, `blood test`, `blood lint`, and `blood build`

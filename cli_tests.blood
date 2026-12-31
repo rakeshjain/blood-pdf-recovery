@@ -1,0 +1,84 @@
+namespace blood_pdf_recovery
+
+priv fn cli_fixture_pdf() -> Vec<u8> {
+    let text = "%PDF-1.3\n"
+    text.push("5 0 obj\n<<\n/V 2\n/R 3\n/Length 128\n/P 4294967292\n/Filter /Standard\n")
+    text.push("/O <058dd6a7646b79aeddf5a3e27a0f21c4d6cd22791d9714895cecd83de15846ca>\n")
+    text.push("/U <432b69f4e67d84f56aff7a043f51153128bf4e5e4e758a4164004e56fffa0108>\n")
+    text.push(">>\nendobj\n")
+    text.push("trailer\n<<\n/Size 6\n")
+    text.push("/ID [ <105a5a70fb40bb119150704e32cbc92c> <105a5a70fb40bb119150704e32cbc92c> ]\n")
+    text.push("/Encrypt 5 0 R\n>>\n%%EOF\n")
+    std.bytes.of_str(text)
+}
+
+test "parse_args handles all supported flags" {
+    let args: Vec<str> = [
+        "doc.pdf",
+        "--mask", "AKHPC1856X",
+        "-t", "4",
+        "--checkpoint", "state.json",
+        "--dramatic",
+        "--no-color",
+    ]
+    let parsed = parse_args(args.view_of())?
+    assert parsed.pdf_path == "doc.pdf"
+    assert parsed.mask == .Some("AKHPC1856X")
+    assert parsed.threads == 4
+    assert parsed.checkpoint == .Some("state.json")
+    assert !parsed.no_checkpoint
+    assert parsed.dramatic
+    assert parsed.color_mode == .ForceOff
+}
+
+test "parse_args supports equals syntax and rejects conflicting color flags" {
+    let eq_args: Vec<str> = ["doc.pdf", "--mask=AKHPC1856X", "--threads=2", "--color", "--no-checkpoint"]
+    let parsed = parse_args(eq_args.view_of())?
+    assert parsed.mask == .Some("AKHPC1856X")
+    assert parsed.threads == 2
+    assert parsed.color_mode == .ForceOn
+    assert parsed.no_checkpoint
+
+    let conflict: Vec<str> = ["doc.pdf", "--color", "--no-color"]
+    let err = try { parse_args(conflict.view_of())? }
+    assert err is .Err(.ConflictingColorFlags)
+
+    let missing: Vec<str> = []
+    let miss_err = try { parse_args(missing.view_of())? }
+    assert miss_err is .Err(.MissingPdfPath)
+}
+
+test "run_cli finds password prints it on stdout and removes checkpoint" {
+    provide { std.tasks.PoolTasks, std.sys.MemFs, std.sys.Clock.Fixed, std.sys.Stdio.Capture } {
+        std.sys.Fs.write("/doc.pdf", cli_fixture_pdf())?
+        let cp = "/custom.cp"
+        write_checkpoint(cp, 0)?
+        let args: Vec<str> = [
+            "/doc.pdf",
+            "--mask", "AKHPC185XX",
+            "--threads", "2",
+            "--checkpoint", cp.clone(),
+            "--no-color",
+        ]
+        let code = run_cli(args.view_of())
+        assert code == 0
+        assert std.sys.Stdio.Capture.stdout_text()? == "AKHPC1856B\n"
+        assert std.sys.Stdio.Capture.stderr_text()?.contains("PASSWORD FOUND")
+        assert !(std.sys.Fs.exists(cp) ?? true)
+    }
+}
+
+test "run_cli returns 1 when password not found or file missing" {
+    provide { std.tasks.PoolTasks, std.sys.MemFs, std.sys.Clock.Fixed, std.sys.Stdio.Capture } {
+        let missing_args: Vec<str> = ["/missing.pdf"]
+        assert run_cli(missing_args.view_of()) == 1
+        assert std.sys.Stdio.Capture.stderr_text()?.contains("PDF not found")
+
+        std.sys.Stdio.Capture.clear_stderr()
+        std.sys.Fs.write("/doc.pdf", cli_fixture_pdf())?
+        let miss_args: Vec<str> = ["/doc.pdf", "--mask", "ZZZAZ999XX", "--no-checkpoint", "--no-color"]
+        assert run_cli(miss_args.view_of()) == 1
+        assert std.sys.Stdio.Capture.stdout_text()? == ""
+        assert std.sys.Stdio.Capture.stderr_text()?.contains("exhausted")
+    }
+}

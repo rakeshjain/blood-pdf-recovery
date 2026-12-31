@@ -32,7 +32,7 @@ test "exhausted when start beyond total" {
 test "parallel search finds known password in masked window" {
     let info = search_fixture_info()
     let mask = MaskedPattern.new("AKHXXXXX6B")?
-    let .Some(known_idx) = mask.index_of(std.bytes.of_str("AKHPC1856B").view_of()) else {
+    let .Some(known_idx) = mask_index_of(mask, std.bytes.of_str("AKHPC1856B").view_of()) else {
         assert false
         return
     }
@@ -55,20 +55,20 @@ test "parallel search finds known password in masked window" {
 test "search with checkpoints writes on miss and removes on success" {
     let info = search_fixture_info()
     let mask = MaskedPattern.new("AKHXXXXX6B")?
-    let .Some(known_idx) = mask.index_of(std.bytes.of_str("AKHPC1856B").view_of()) else {
+    let .Some(known_idx) = mask_index_of(mask, std.bytes.of_str("AKHPC1856B").view_of()) else {
         assert false
         return
     }
     let cp_path = checkpoint_path_for("/sample.pdf")
     assert cp_path == "/sample.pdf.checkpoint"
 
-    provide { std.sys.MemFs, std.sys.Clock.Fixed } {
+    provide { std.sys.MemFs, std.sys.Clock.Fixed, std.sys.Stdio.Null } {
         let miss_opts = SearchOptions {
             start_index: known_idx - 10,
             end_index: known_idx - 2,
             checkpoint_interval: 3,
         }
-        let miss = search_with_checkpoints(info, .Some(mask), miss_opts, .Some(cp_path))?
+        let miss = search_with_checkpoints(info, .Some(mask), miss_opts, .Some(cp_path), .Quiet)?
         assert miss.password == ""
         assert miss.checked == 8
         assert read_checkpoint(cp_path) == .Some(known_idx - 2)
@@ -78,7 +78,7 @@ test "search with checkpoints writes on miss and removes on success" {
             end_index: known_idx + 5,
             checkpoint_interval: 3,
         }
-        let hit = search_with_checkpoints(info, .Some(mask), resume_opts, .Some(cp_path))?
+        let hit = search_with_checkpoints(info, .Some(mask), resume_opts, .Some(cp_path), .Quiet)?
         assert hit.password == "AKHPC1856B"
         assert hit.index == known_idx
         assert hit.checked == 3
@@ -89,7 +89,7 @@ test "search with checkpoints writes on miss and removes on success" {
 test "parallel search resumes from checkpoint and removes it on success" {
     let info = search_fixture_info()
     let mask = MaskedPattern.new("AKHXXXXX6B")?
-    let .Some(known_idx) = mask.index_of(std.bytes.of_str("AKHPC1856B").view_of()) else {
+    let .Some(known_idx) = mask_index_of(mask, std.bytes.of_str("AKHPC1856B").view_of()) else {
         assert false
         return
     }
@@ -112,8 +112,8 @@ test "parallel search resumes from checkpoint and removes it on success" {
 
 test "search uses masked pattern only" {
     let mask = MaskedPattern.new("AKHXXXXX6B")?
-    assert mask.contains(std.bytes.of_str("AKHPC1856B").view_of())
-    assert !mask.contains(std.bytes.of_str("ZZZZZZZZZZ").view_of())
+    assert mask_index_of(mask, std.bytes.of_str("AKHPC1856B").view_of()).is_some()
+    assert mask_index_of(mask, std.bytes.of_str("ZZZZZZZZZZ").view_of()).is_none()
 }
 
 test "checkpoint json roundtrip" {

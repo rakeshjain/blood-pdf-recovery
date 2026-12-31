@@ -1,0 +1,288 @@
+namespace blood_pdf_recovery
+
+/// CLI argument-parsing result.
+@derive(Eq, Show)
+pub struct CliArgs {
+    pub pdf_path: str,
+    pub mask: Option<str>,
+    pub threads: u64,
+    pub checkpoint: Option<str>,
+    pub no_checkpoint: bool,
+    pub dramatic: bool,
+    pub color_mode: ColorMode,
+    pub show_help: bool,
+}
+
+/// Color selection requested on the command line.
+@derive(Copy, Eq, Show)
+pub enum ColorMode {
+    Auto,
+    ForceOn,
+    ForceOff,
+}
+
+/// Errors produced when parsing command-line arguments.
+@derive(Eq, Show)
+pub enum CliError {
+    MissingPdfPath,
+    UnexpectedArg { arg: str },
+    MissingValue { flag: str },
+    InvalidThreads { raw: str },
+    ConflictingColorFlags,
+    UnknownFlag { flag: str },
+}
+
+priv fn parse_flag_value(args: [str], index: u64, flag: str) -> (str, u64) fails { CliError } {
+    if index + 1 >= args.len() {
+        fail CliError.MissingValue { flag: flag.clone() }
+    }
+    (args[index + 1].clone(), index + 2)
+}
+
+priv fn parse_threads_value(raw: str) -> u64 fails { CliError } {
+    let value = try { std.num.parse_u64(raw)? } catch {
+        std.Malformed { .. } | std.Overflow { .. } => fail CliError.InvalidThreads { raw: raw.clone() }
+    }
+    if value == 0 {
+        fail CliError.InvalidThreads { raw: raw.clone() }
+    }
+    value
+}
+
+priv fn split_flag_eq(arg: str) -> Option<(str, str)> {
+    let eq_idx = try { arg.find("=")? } catch {
+        std.NotFound { .. } => return .None
+    }
+    .Some((arg[0..eq_idx].clone(), arg[(eq_idx + 1)..arg.len()].clone()))
+}
+
+priv fn set_color_mode(current: ColorMode, next: ColorMode) -> ColorMode fails { CliError } {
+    if current != .Auto && current != next {
+        fail CliError.ConflictingColorFlags
+    }
+    next
+}
+
+priv fn apply_value_flag(
+    flag: str,
+    val: str,
+    mut parsed: CliArgs,
+) -> bool fails { CliError } {
+    if flag == "--mask" {
+        parsed.mask = .Some(val.clone())
+        return true
+    }
+    if flag == "--checkpoint" {
+        parsed.checkpoint = .Some(val.clone())
+        return true
+    }
+    if flag == "-t" || flag == "--threads" {
+        parsed.threads = parse_threads_value(val)?
+        return true
+    }
+    false
+}
+
+/// Parse command-line arguments matching the original Python CLI.
+pub fn parse_args(args: [str]) -> CliArgs fails { CliError } {
+    let parsed = CliArgs {
+        pdf_path: "",
+        mask: .None,
+        threads: 0,
+        checkpoint: .None,
+        no_checkpoint: false,
+        dramatic: false,
+        color_mode: .Auto,
+        show_help: false,
+    }
+    let idx: u64 = 0
+    while idx < args.len() {
+        let arg = args[idx]
+        if arg == "-h" || arg == "--help" {
+            parsed.show_help = true
+            return parsed
+        }
+        if arg == "--no-checkpoint" {
+            parsed.no_checkpoint = true
+            idx = idx + 1
+            continue
+        }
+        if arg == "--dramatic" {
+            parsed.dramatic = true
+            idx = idx + 1
+            continue
+        }
+        if arg == "--color" {
+            parsed.color_mode = set_color_mode(parsed.color_mode, .ForceOn)?
+            idx = idx + 1
+            continue
+        }
+        if arg == "--no-color" {
+            parsed.color_mode = set_color_mode(parsed.color_mode, .ForceOff)?
+            idx = idx + 1
+            continue
+        }
+        if split_flag_eq(arg) is .Some((flag, val)) {
+            if !apply_value_flag(flag, val, mut parsed)? {
+                fail CliError.UnknownFlag { flag }
+            }
+            idx = idx + 1
+            continue
+        }
+        if arg == "--mask" || arg == "--checkpoint" || arg == "-t" || arg == "--threads" {
+            let (val, next_idx) = parse_flag_value(args, idx, arg)?
+            let _ = apply_value_flag(arg, val, mut parsed)?
+            idx = next_idx
+            continue
+        }
+        if arg.starts_with("-") {
+            fail CliError.UnknownFlag { flag: arg.clone() }
+        }
+        if !parsed.pdf_path.is_empty() {
+            fail CliError.UnexpectedArg { arg: arg.clone() }
+        }
+        parsed.pdf_path = arg.clone()
+        idx = idx + 1
+    }
+    if parsed.pdf_path.is_empty() {
+        fail CliError.MissingPdfPath
+    }
+    parsed
+}
+
+priv fn print_usage() needs { std.sys.Stdio } {
+    std.sys.Stdio.eprintln("usage: blood-pdf-recovery <pdf> [--mask MASK] [-t|--threads N] [--checkpoint PATH | --no-checkpoint] [--dramatic] [--color|--no-color]")
+}
+
+priv fn report_result(result: SearchResult, color_on: bool) -> u8 needs { std.sys.Stdio } {
+    if !result.password.is_empty() {
+        std.sys.Stdio.eprintln("\n=== PASSWORD FOUND ===")
+        let colored = colorize(result.password, "${ANSI_GREEN}${ANSI_BOLD}", color_on)
+        std.sys.Stdio.eprintln("password: $colored")
+        std.sys.Stdio.eprintln("index: ${result.index}")
+        std.sys.Stdio.eprintln("checked: ${result.checked}")
+        std.sys.Stdio.eprintln("time: ${format_elapsed(result.elapsed_ns)}")
+        let out_line = "${result.password}\n"
+        try { std.sys.Stdio.write_out(std.bytes.of_str(out_line).view_of())? } catch {
+            std.sys.IoError { .. } => return 1
+        }
+        return 0
+    }
+    std.sys.Stdio.eprintln("\nsearch exhausted: ${result.checked} candidates checked, no match")
+    std.sys.Stdio.eprintln("time: ${format_elapsed(result.elapsed_ns)}")
+    std.sys.Stdio.eprintln("error: password not found in the pattern search space")
+    1
+}
+
+/// Execute the CLI with explicit arguments and return the process exit code (0 found, 1 otherwise).
+pub fn run_cli(
+    args: [str],
+) -> u8 needs { std.tasks.Tasks, std.sys.Fs, std.sys.Clock, std.sys.Stdio } {
+    let parsed = try { parse_args(args)? } catch {
+        err => {
+            std.sys.Stdio.eprintln("error: $err")
+            print_usage()
+            return 1
+        }
+    }
+    if parsed.show_help {
+        print_usage()
+        return 0
+    }
+    if !(std.sys.Fs.exists(parsed.pdf_path) ?? false) {
+        std.sys.Stdio.eprintln("error: PDF not found: ${parsed.pdf_path}")
+        return 1
+    }
+    let info = try { read_encryption_dict(parsed.pdf_path)? } catch {
+        PdfError.NotEncrypted => {
+            std.sys.Stdio.eprintln("error: PDF is not encrypted: ${parsed.pdf_path}")
+            return 1
+        }
+        PdfError.MissingTrailer => {
+            std.sys.Stdio.eprintln("error: could not read encryption dictionary: missing trailer")
+            return 1
+        }
+        PdfError.MissingEncryptObject => {
+            std.sys.Stdio.eprintln("error: could not read encryption dictionary: missing /Encrypt object")
+            return 1
+        }
+        PdfError.UnsupportedFilter => {
+            std.sys.Stdio.eprintln("error: unsupported encryption filter (expected /Standard)")
+            return 1
+        }
+        PdfError.MissingField { name } => {
+            std.sys.Stdio.eprintln("error: encryption dictionary missing required field: $name")
+            return 1
+        }
+        PdfError.Malformed { detail } => {
+            std.sys.Stdio.eprintln("error: malformed PDF encryption dictionary: $detail")
+            return 1
+        }
+        std.sys.IoError { path, kind } => {
+            std.sys.Stdio.eprintln("error: could not read PDF file $path: $kind")
+            return 1
+        }
+    }
+    std.sys.Stdio.eprintln("encryption: revision=${info.revision} key_length=${info.key_length_bits} bits permissions=${info.permissions}")
+
+    let pattern_opt: Option<MaskedPattern> = match parsed.mask {
+        .Some(mask_str) => {
+            let masked = try { MaskedPattern.new(mask_str)? } catch {
+                err => {
+                    std.sys.Stdio.eprintln("error: invalid mask: $err")
+                    return 1
+                }
+            }
+            std.sys.Stdio.eprintln(
+                "mask: $mask_str -> ${masked.len()} candidates in masked search space"
+            )
+            .Some(move masked)
+        }
+        .None => {
+            std.sys.Stdio.eprintln("search space: $TOTAL_CANDIDATES candidates")
+            .None
+        }
+    }
+
+    let cp_path_owned = match parsed.checkpoint {
+        .Some(p) => p.clone(),
+        .None => checkpoint_path_for(parsed.pdf_path),
+    }
+    let cp_opt: Option<view str> = if parsed.no_checkpoint { .None } else { .Some(cp_path_owned) }
+    if cp_opt is .Some(path) {
+        if read_checkpoint(path) is .Some(saved) {
+            std.sys.Stdio.eprintln("resuming from checkpoint index $saved")
+        }
+    }
+
+    let color_on = match parsed.color_mode {
+        .ForceOn => true,
+        .ForceOff => false,
+        .Auto => std.sys.Stdio.is_tty(2),
+    }
+    let opts = SearchOptions { num_workers: parsed.threads }
+    let pattern_view: Option<view MaskedPattern> = match pattern_opt {
+        .Some(m) => .Some(m),
+        .None => .None,
+    }
+    let result = if parsed.dramatic {
+        let progress = if color_on { ProgressMode.Color } else { ProgressMode.Plain }
+        try { search_with_checkpoints(info, pattern_view, opts, cp_opt, progress)? } catch {
+            err => {
+                std.sys.Stdio.eprintln("error: search failed: $err")
+                return 1
+            }
+        }
+    } else {
+        search(info, pattern_view, opts, cp_opt)
+    }
+    report_result(result, color_on)
+}
+
+/// Program entry point for `blood-pdf-recovery`.
+pub fn main() -> u8 {
+    provide { std.sys.Host, std.tasks.PoolTasks } {
+        let args = std.os.args()
+        run_cli(args.view_of())
+    }
+}
