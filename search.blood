@@ -16,6 +16,9 @@ pub struct SearchResult {
 }
 
 /// Optional tuning parameters for `search`.
+///
+/// `chunk_size` is currently reserved for backward compatibility.
+/// `checkpoint_interval` controls write frequency when `checkpoint_path` is provided.
 @derive(Copy, Eq, Show)
 pub struct SearchOptions {
     pub start_index: u64 = 0,
@@ -383,12 +386,13 @@ priv fn scan_worker_slice(
 
 /// Parallel brute-force search over the full pattern space or a `MaskedPattern`.
 ///
-/// Splits the search space into one slice per worker thread so each thread owns
-/// a dedicated progress row (`T0..T{n-1}`) under `TOTAL` when stderr is a TTY
-/// and `workers <= 8`. Falls back to a single progress line otherwise.
+/// Without `checkpoint_path`, splits the search space into one slice per worker
+/// thread so each thread owns a dedicated progress row (`T0..T{n-1}`) under `TOTAL`
+/// when stderr is a TTY and `workers <= 8`. Falls back to a single progress line otherwise.
 ///
-/// If `checkpoint_path` is provided, search resumes from `max(opts.start_index, checkpoint.next_index)`
-/// and removes the checkpoint file when the password is found.
+/// With `checkpoint_path`, runs sequentially in exact index order so periodic JSON
+/// checkpoints never skip unchecked candidates on resume, and removes the checkpoint
+/// file when the password is found.
 pub fn search(
     info: EncryptionInfo,
     pattern: Option<view MaskedPattern>,
@@ -396,8 +400,27 @@ pub fn search(
     checkpoint_path: Option<view str>,
     progress: ProgressMode,
 ) -> SearchResult needs { std.tasks.Tasks, std.sys.Fs, std.sys.Clock, std.sys.Stdio } {
+    if checkpoint_path is .Some(path) {
+        return try {
+            search_with_checkpoints(info, pattern, opts, .Some(path), progress)?
+        } catch {
+            std.sys.IoError { path: err_path, kind } => {
+                std.sys.Stdio.eprintln("warning: checkpoint I/O failed at $err_path: $kind")
+                SearchResult { password: "", index: resolve_start_index(opts, .Some(path)), checked: 0, elapsed_ns: 0 }
+            }
+        }
+    }
+    search_parallel(info, pattern, opts, progress)
+}
+
+priv fn search_parallel(
+    info: EncryptionInfo,
+    pattern: Option<view MaskedPattern>,
+    opts: SearchOptions,
+    progress: ProgressMode,
+) -> SearchResult needs { std.tasks.Tasks, std.sys.Clock, std.sys.Stdio } {
     let end_index = resolve_end_index(pattern, opts)
-    let start_index = resolve_start_index(opts, checkpoint_path)
+    let start_index = opts.start_index
     if start_index >= end_index {
         return SearchResult {
             password: "",
@@ -459,17 +482,7 @@ pub fn search(
     match match_opt {
         .Some(hit) => {
             let password = candidate_to_str(hit.candidate.view_of())
-            if progress != .Quiet {
-                if multi_row {
-                    let status = "${colorize("FOUND:", ANSI_BRIGHT_GREEN_BOLD, true)} $password in ${format_elapsed(elapsed_ns)}"
-                    write_stderr_raw(format_multi_frame(final_progress, end_index, elapsed_ns, true, .Some(status)))
-                } else {
-                    finish_progress_frame(true, total_checked, end_index, elapsed_ns, password, progress == .Color)
-                }
-            }
-            if checkpoint_path is .Some(path) {
-                remove_checkpoint(path)
-            }
+            report_parallel_finish(final_progress, multi_row, true, total_checked, end_index, elapsed_ns, password, progress)
             SearchResult {
                 password,
                 index: hit.index,
@@ -478,14 +491,7 @@ pub fn search(
             }
         }
         .None => {
-            if progress != .Quiet {
-                if multi_row {
-                    let status = "${colorize("exhausted", ANSI_BRIGHT_RED, true)} in ${format_elapsed(elapsed_ns)}"
-                    write_stderr_raw(format_multi_frame(final_progress, end_index, elapsed_ns, true, .Some(status)))
-                } else {
-                    finish_progress_frame(false, total_checked, end_index, elapsed_ns, "", progress == .Color)
-                }
-            }
+            report_parallel_finish(final_progress, multi_row, false, total_checked, end_index, elapsed_ns, "", progress)
             SearchResult {
                 password: "",
                 index: end_index,
@@ -493,6 +499,31 @@ pub fn search(
                 elapsed_ns,
             }
         }
+    }
+}
+
+priv fn report_parallel_finish(
+    final_progress: MultiProgress,
+    multi_row: bool,
+    found: bool,
+    total_checked: u64,
+    end_index: u64,
+    elapsed_ns: u64,
+    password: str,
+    progress: ProgressMode,
+) needs { std.sys.Stdio } {
+    if progress == .Quiet {
+        return
+    }
+    if multi_row {
+        let status = if found {
+            "${colorize("FOUND:", ANSI_BRIGHT_GREEN_BOLD, true)} $password in ${format_elapsed(elapsed_ns)}"
+        } else {
+            "${colorize("exhausted", ANSI_BRIGHT_RED, true)} in ${format_elapsed(elapsed_ns)}"
+        }
+        write_stderr_raw(format_multi_frame(final_progress, end_index, elapsed_ns, true, .Some(status)))
+    } else {
+        finish_progress_frame(found, total_checked, end_index, elapsed_ns, password, progress == .Color)
     }
 }
 
@@ -548,15 +579,8 @@ priv fn render_progress_frame(
     color_on: bool,
 ) needs { std.sys.Stdio } {
     let safe_total = std.num.max(total, 1u64)
-    let percent = std.num.min(100u64, (checked * 100) / safe_total)
-    let filled = (BAR_WIDTH * percent) / 100
-    let bar_fill = ""
-    for _ in 0..filled { bar_fill.push("#") }
-    let bar_rest = ""
-    for _ in filled..BAR_WIDTH { bar_rest.push("-") }
-    let elapsed_ms = elapsed_ns / 1_000_000
-    let rate = if elapsed_ms > 0 { (checked * 1000) / elapsed_ms } else { 0u64 }
-    let bar = "${colorize(bar_fill, ANSI_GREEN, color_on)}$bar_rest"
+    let (bar, percent) = build_bar(checked, safe_total, color_on)
+    let rate = calc_rate(checked, elapsed_ns)
     let pct_str = colorize("${percent}%", ANSI_YELLOW, color_on)
     let count_str = "${colorize("$checked", ANSI_CYAN, color_on)}/${colorize("$safe_total", ANSI_CYAN, color_on)}"
     let rate_str = colorize("$rate", ANSI_CYAN, color_on)
@@ -574,16 +598,13 @@ priv fn finish_progress_frame(
     color_on: bool,
 ) needs { std.sys.Stdio } {
     let safe_total = std.num.max(total, 1u64)
-    let bar_fill = ""
-    for _ in 0..BAR_WIDTH { bar_fill.push("#") }
-    let elapsed_ms = elapsed_ns / 1_000_000
-    let rate = if elapsed_ms > 0 { (checked * 1000) / elapsed_ms } else { 0u64 }
+    let (bar, _) = build_bar(safe_total, safe_total, color_on)
+    let rate = calc_rate(checked, elapsed_ns)
     let status = if found {
         "${colorize("FOUND:", ANSI_BRIGHT_GREEN_BOLD, color_on)} $password in ${format_elapsed(elapsed_ns)}"
     } else {
         "${colorize("exhausted", ANSI_BRIGHT_RED, color_on)} in ${format_elapsed(elapsed_ns)}"
     }
-    let bar = colorize(bar_fill, ANSI_GREEN, color_on)
     let count_str = "${colorize("$checked", ANSI_CYAN, color_on)}/${colorize("$safe_total", ANSI_CYAN, color_on)}"
     let rate_str = colorize("$rate", ANSI_CYAN, color_on)
     write_stderr_raw("\r[$bar] 100% | $count_str | $rate_str cand/s | $status\n")

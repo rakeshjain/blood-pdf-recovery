@@ -8,7 +8,6 @@ pub struct CliArgs {
     pub threads: u64,
     pub checkpoint: Option<str>,
     pub no_checkpoint: bool,
-    pub dramatic: bool,
     pub color_mode: ColorMode,
     pub show_help: bool,
 }
@@ -83,7 +82,7 @@ priv fn apply_value_flag(
     false
 }
 
-/// Parse command-line arguments matching the original Python CLI.
+/// Parse command-line arguments.
 pub fn parse_args(args: [str]) -> CliArgs fails { CliError } {
     let parsed = CliArgs {
         pdf_path: "",
@@ -91,7 +90,6 @@ pub fn parse_args(args: [str]) -> CliArgs fails { CliError } {
         threads: 0,
         checkpoint: .None,
         no_checkpoint: false,
-        dramatic: false,
         color_mode: .Auto,
         show_help: false,
     }
@@ -104,11 +102,6 @@ pub fn parse_args(args: [str]) -> CliArgs fails { CliError } {
         }
         if arg == "--no-checkpoint" {
             parsed.no_checkpoint = true
-            idx = idx + 1
-            continue
-        }
-        if arg == "--dramatic" {
-            parsed.dramatic = true
             idx = idx + 1
             continue
         }
@@ -150,8 +143,44 @@ pub fn parse_args(args: [str]) -> CliArgs fails { CliError } {
     parsed
 }
 
-priv fn print_usage() needs { std.sys.Stdio } {
-    std.sys.Stdio.eprintln("usage: blood-pdf-recovery <pdf> [--mask MASK] [-t|--threads N] [--checkpoint PATH | --no-checkpoint] [--dramatic] [--color|--no-color] (defaults: no checkpoint, live progress on all threads)")
+priv fn format_cli_error(err: CliError) -> str {
+    match err {
+        CliError.MissingPdfPath => "missing PDF file path",
+        CliError.UnexpectedArg { arg } => "unexpected positional argument: $arg",
+        CliError.MissingValue { flag } => "missing value for flag: $flag",
+        CliError.InvalidThreads { raw } => "invalid thread count (expected positive integer): $raw",
+        CliError.ConflictingColorFlags => "cannot combine --color and --no-color",
+        CliError.UnknownFlag { flag } => "unknown flag: $flag",
+    }
+}
+
+priv fn help_text() -> str {
+    let text = "blood-pdf-recovery - recover forgotten passwords for authorized R2/R3 PDFs\n\n"
+    text.push("USAGE:\n")
+    text.push("  blood-pdf-recovery <pdf> [OPTIONS]\n\n")
+    text.push("OPTIONS:\n")
+    text.push("  --mask MASK         10-char mask over [A-Z]{3}[ABCFGHLJPT][A-Z][0-9]{4}[A-Z] (X = unknown)\n")
+    text.push("  -t, --threads N     Worker thread count for parallel search (default: auto)\n")
+    text.push("  --checkpoint PATH   Save/resume JSON progress sequentially (exact index order)\n")
+    text.push("  --no-checkpoint     Disable checkpointing (default)\n")
+    text.push("  --color             Force ANSI color and multi-row progress\n")
+    text.push("  --no-color          Disable ANSI color output (also respects NO_COLOR)\n")
+    text.push("  -h, --help          Show this help message and exit\n\n")
+    text.push("EXIT CODES:\n")
+    text.push("  0  Password found (printed to stdout) or --help displayed\n")
+    text.push("  1  Password not found, invalid arguments, or PDF error\n")
+    text
+}
+
+priv fn print_usage_stderr() needs { std.sys.Stdio } {
+    std.sys.Stdio.eprintln("usage: blood-pdf-recovery <pdf> [--mask MASK] [-t|--threads N] [--checkpoint PATH | --no-checkpoint] [--color|--no-color] [-h|--help]")
+}
+
+priv fn print_help_stdout() -> u8 needs { std.sys.Stdio } {
+    try { std.sys.Stdio.write_out(std.bytes.of_str(help_text()).view_of())? } catch {
+        std.sys.IoError { .. } => return 1
+    }
+    0
 }
 
 priv fn report_result(result: SearchResult, color_on: bool) -> u8 needs { std.sys.Stdio } {
@@ -174,57 +203,70 @@ priv fn report_result(result: SearchResult, color_on: bool) -> u8 needs { std.sy
     1
 }
 
+priv fn report_pdf_error(pdf_path: str, err: PdfError) needs { std.sys.Stdio } {
+    match err {
+        PdfError.NotEncrypted => std.sys.Stdio.eprintln("error: PDF is not encrypted: $pdf_path"),
+        PdfError.MissingTrailer => std.sys.Stdio.eprintln("error: could not read encryption dictionary: missing trailer"),
+        PdfError.MissingEncryptObject => std.sys.Stdio.eprintln("error: could not read encryption dictionary: missing /Encrypt object"),
+        PdfError.UnsupportedFilter => std.sys.Stdio.eprintln("error: unsupported encryption filter (expected /Standard)"),
+        PdfError.UnsupportedRevision { revision } => {
+            std.sys.Stdio.eprintln("error: unsupported encryption revision R=$revision (only R=2 and R=3 are supported)")
+        }
+        PdfError.MissingField { name } => std.sys.Stdio.eprintln("error: encryption dictionary missing required field: $name"),
+        PdfError.Malformed { detail } => std.sys.Stdio.eprintln("error: malformed PDF encryption dictionary: $detail"),
+    }
+}
+
+priv fn load_encryption_info(pdf_path: str) -> Option<EncryptionInfo> needs { std.sys.Fs, std.sys.Stdio } {
+    if !(std.sys.Fs.exists(pdf_path) ?? false) {
+        std.sys.Stdio.eprintln("error: PDF not found: $pdf_path")
+        return .None
+    }
+    let info = try { read_encryption_dict(pdf_path)? } catch {
+        std.sys.IoError { path, kind } => {
+            std.sys.Stdio.eprintln("error: could not read PDF file $path: $kind")
+            return .None
+        }
+        err => {
+            report_pdf_error(pdf_path, err)
+            return .None
+        }
+    }
+    std.sys.Stdio.eprintln("encryption: revision=${info.revision} key_length=${info.key_length_bits} bits permissions=${info.permissions}")
+    .Some(move info)
+}
+
+priv fn resolve_color_on(mode: ColorMode) -> bool needs { std.sys.Env, std.sys.Stdio } {
+    match mode {
+        .ForceOn => true,
+        .ForceOff => false,
+        .Auto => {
+            if std.sys.Env.var_non_empty("NO_COLOR").is_some() {
+                false
+            } else {
+                std.sys.Stdio.is_tty(2)
+            }
+        }
+    }
+}
+
 /// Execute the CLI with explicit arguments and return the process exit code (0 found, 1 otherwise).
 pub fn run_cli(
     args: [str],
-) -> u8 needs { std.tasks.Tasks, std.sys.Fs, std.sys.Clock, std.sys.Stdio } {
+) -> u8 needs { std.tasks.Tasks, std.sys.Fs, std.sys.Clock, std.sys.Stdio, std.sys.Env } {
     let parsed = try { parse_args(args)? } catch {
         err => {
-            std.sys.Stdio.eprintln("error: $err")
-            print_usage()
+            std.sys.Stdio.eprintln("error: ${format_cli_error(err)}")
+            print_usage_stderr()
             return 1
         }
     }
     if parsed.show_help {
-        print_usage()
-        return 0
+        return print_help_stdout()
     }
-    if !(std.sys.Fs.exists(parsed.pdf_path) ?? false) {
-        std.sys.Stdio.eprintln("error: PDF not found: ${parsed.pdf_path}")
+    let .Some(info) = load_encryption_info(parsed.pdf_path) else {
         return 1
     }
-    let info = try { read_encryption_dict(parsed.pdf_path)? } catch {
-        PdfError.NotEncrypted => {
-            std.sys.Stdio.eprintln("error: PDF is not encrypted: ${parsed.pdf_path}")
-            return 1
-        }
-        PdfError.MissingTrailer => {
-            std.sys.Stdio.eprintln("error: could not read encryption dictionary: missing trailer")
-            return 1
-        }
-        PdfError.MissingEncryptObject => {
-            std.sys.Stdio.eprintln("error: could not read encryption dictionary: missing /Encrypt object")
-            return 1
-        }
-        PdfError.UnsupportedFilter => {
-            std.sys.Stdio.eprintln("error: unsupported encryption filter (expected /Standard)")
-            return 1
-        }
-        PdfError.MissingField { name } => {
-            std.sys.Stdio.eprintln("error: encryption dictionary missing required field: $name")
-            return 1
-        }
-        PdfError.Malformed { detail } => {
-            std.sys.Stdio.eprintln("error: malformed PDF encryption dictionary: $detail")
-            return 1
-        }
-        std.sys.IoError { path, kind } => {
-            std.sys.Stdio.eprintln("error: could not read PDF file $path: $kind")
-            return 1
-        }
-    }
-    std.sys.Stdio.eprintln("encryption: revision=${info.revision} key_length=${info.key_length_bits} bits permissions=${info.permissions}")
-
     let pattern_opt: Option<MaskedPattern> = match parsed.mask {
         .Some(mask_str) => {
             let masked = try { MaskedPattern.new(mask_str)? } catch {
@@ -233,9 +275,7 @@ pub fn run_cli(
                     return 1
                 }
             }
-            std.sys.Stdio.eprintln(
-                "mask: $mask_str -> ${masked.len()} candidates in masked search space"
-            )
+            std.sys.Stdio.eprintln("mask: $mask_str -> ${masked.len()} candidates in masked search space")
             .Some(move masked)
         }
         .None => {
@@ -243,7 +283,6 @@ pub fn run_cli(
             .None
         }
     }
-
     let cp_path_owned = match parsed.checkpoint {
         .Some(p) => p.clone(),
         .None => "",
@@ -257,13 +296,9 @@ pub fn run_cli(
         if read_checkpoint(path) is .Some(saved) {
             std.sys.Stdio.eprintln("resuming from checkpoint index $saved")
         }
+        std.sys.Stdio.eprintln("checkpointing enabled at $path (sequential exact-order search)")
     }
-
-    let color_on = match parsed.color_mode {
-        .ForceOn => true,
-        .ForceOff => false,
-        .Auto => std.sys.Stdio.is_tty(2),
-    }
+    let color_on = resolve_color_on(parsed.color_mode)
     let progress = if color_on { ProgressMode.Color } else { ProgressMode.Plain }
     let opts = SearchOptions { num_workers: parsed.threads }
     let pattern_view: Option<view MaskedPattern> = match pattern_opt {

@@ -190,3 +190,29 @@ test "parse_encryption_dict rejects unencrypted and non-standard PDFs" {
     let non_std_res = try { parse_encryption_dict(non_std.view_of())? }
     assert non_std_res is .Err(.UnsupportedFilter)
 }
+
+test "parse_encryption_dict rejects unsupported revisions invalid length and int overflow" {
+    let r4_pdf = std.bytes.of_str(
+        "%PDF-1.6\ntrailer\n<< /ID [ <00> <00> ] /Encrypt << /Filter /Standard /R 4 /Length 128 /P -4 /O (o) /U (u) >> >>\n%%EOF\n"
+    )
+    let r4_res = try { parse_encryption_dict(r4_pdf.view_of())? }
+    assert r4_res is .Err(.UnsupportedRevision { revision: 4 })
+
+    let r6_pdf = std.bytes.of_str(
+        "%PDF-1.7\ntrailer\n<< /ID [ <00> <00> ] /Encrypt << /Filter /Standard /R 6 /Length 256 /P -4 /O (o) /U (u) >> >>\n%%EOF\n"
+    )
+    let r6_res = try { parse_encryption_dict(r6_pdf.view_of())? }
+    assert r6_res is .Err(.UnsupportedRevision { revision: 6 })
+
+    let bad_len = std.bytes.of_str(
+        "%PDF-1.3\ntrailer\n<< /ID [ <00> <00> ] /Encrypt << /Filter /Standard /R 3 /Length 13 /P -4 /O (o) /U (u) >> >>\n%%EOF\n"
+    )
+    let len_res = try { parse_encryption_dict(bad_len.view_of())? }
+    assert len_res is .Err(.Malformed { .. })
+
+    let overflow = std.bytes.of_str(
+        "%PDF-1.3\ntrailer\n<< /ID [ <00> <00> ] /Encrypt << /Filter /Standard /R 2 /P 99999999999999999999999 /O (o) /U (u) >> >>\n%%EOF\n"
+    )
+    let ov_res = try { parse_encryption_dict(overflow.view_of())? }
+    assert ov_res is .Err(.Malformed { .. })
+}

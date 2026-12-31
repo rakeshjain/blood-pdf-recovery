@@ -142,6 +142,37 @@ test "search uses masked pattern only" {
     assert mask_index_of(mask, std.bytes.of_str("ZZZZZZZZZZ").view_of()).is_none()
 }
 
+test "search with checkpoint path writes on miss and removes on success" {
+    let info = search_fixture_info()
+    let mask = MaskedPattern.new("AKHXXXXX6B")?
+    let .Some(known_idx) = mask_index_of(mask, std.bytes.of_str("AKHPC1856B").view_of()) else {
+        assert false
+        return
+    }
+    let cp_path = checkpoint_path_for("/routed.pdf")
+    provide { std.tasks.PoolTasks, std.sys.MemFs, std.sys.Clock.Fixed, std.sys.Stdio.Null } {
+        let miss_opts = SearchOptions {
+            start_index: known_idx - 10,
+            end_index: known_idx - 2,
+            num_workers: 4,
+            checkpoint_interval: 3,
+        }
+        let miss = search(info, .Some(mask), miss_opts, .Some(cp_path), .Quiet)
+        assert miss.password == ""
+        assert read_checkpoint(cp_path) == .Some(known_idx - 2)
+
+        let hit_opts = SearchOptions {
+            start_index: 0,
+            end_index: known_idx + 10,
+            num_workers: 4,
+            checkpoint_interval: 3,
+        }
+        let hit = search(info, .Some(mask), hit_opts, .Some(cp_path), .Quiet)
+        assert hit.password == "AKHPC1856B"
+        assert !(std.sys.Fs.exists(cp_path) ?? true)
+    }
+}
+
 test "checkpoint json roundtrip" {
     let encoded = std.json.encode(Checkpoint { next_index: 209_500 })
     assert encoded == "{\"next_index\":209500}"
