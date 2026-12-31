@@ -31,5 +31,6 @@
 - [x] Remove unused `--dramatic` flag, route `--help` to `stdout`, respect `NO_COLOR`, and format `CliError` messages in `cli.blood`
 - [x] Add edge-case tests in `crypto_tests.blood`, `search_tests.blood`, and `cli_tests.blood`
 - [x] Add `README.md`, `docs/architecture.md`, `assets/wordmark.svg`, `SECURITY.md`, `CONTRIBUTING.md`, `CHANGELOG.md`, `.editorconfig`, and `.github/pull_request_template.md`
-- [ ] Confirm Blood CI installer and pinned action SHAs before adding `.github/workflows/ci.yml`
-- [ ] Owner check: confirm `AKHXXXXX6B` / `AKHPC1856B` test fixture provenance and move `files-to-process/` outside the repo
+- [x] Replace real personal test fixtures with synthetic vectors (`QWRAB4291Q` / `QWRXXXXX1Q`)
+- [x] Add MIT `LICENSE`, `.github/workflows/ci.yml` (SHA-256 verified Blood `0.0.28`), and remove stale `blood_pdf_recovery` binary
+- [ ] Owner action: move `files-to-process/` outside the repo and run coordinated git history rewrite (`git filter-repo`) if purging prior commits from remote history

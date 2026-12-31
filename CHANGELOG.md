@@ -9,7 +9,8 @@ All notable changes are recorded from the repository's actual commit history. No
 - `PdfError.UnsupportedRevision` validation (explicitly accepts only ISO 32000-1 R2/R3), `/Length` validation (`8..=128`, multiple of `8`), and `i64` overflow protection in `parse_int`.
 - `NO_COLOR` environment variable support in `cli.blood` (`Auto` color mode).
 - Multi-line `--help` output routed to `stdout` and human-readable `CliError` messages on `stderr`.
-- Repository documentation (`README.md`, `docs/architecture.md`, `SECURITY.md`, `CONTRIBUTING.md`, `CHANGELOG.md`, `assets/wordmark.svg`, `.editorconfig`, `.github/pull_request_template.md`).
+- Repository documentation (`README.md`, `docs/architecture.md`, `SECURITY.md`, `CONTRIBUTING.md`, `CHANGELOG.md`, `LICENSE`, `assets/wordmark.svg`, `.editorconfig`, `.github/pull_request_template.md`, `.github/workflows/ci.yml`).
+- Synthetic R2/R3 test fixtures replacing the initial real personal test vector.
 - Edge-case tests for unsupported revisions, invalid `/Length`, `parse_int` overflow, `--help` stdout routing, `NO_COLOR`, checkpoint writes via `search()` and `run_cli()`.
 
 ### Changed

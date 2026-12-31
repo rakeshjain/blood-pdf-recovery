@@ -4,7 +4,7 @@
 
 Multi-threaded Blood CLI for recovering forgotten user passwords on **your own** ISO 32000-1 (Revision 2 / Revision 3) Standard Security Handler encrypted PDFs using fixed 10-character pattern masks.
 
-> **Status:** Early development (`0.1.0`, Blood `0.0.28` pinned in [`package.blood`](package.blood)) · Private repository · No license file selected yet
+> **Status:** Early development (`0.1.0`, Blood `0.0.28` pinned in [`package.blood`](package.blood)) · Private repository · [MIT License](LICENSE)
 
 [Quick Start](#quick-start) · [Usage](#usage) · [Pattern Format](#pattern-and-mask-format) · [Architecture](docs/architecture.md) · [Limitations](#limitations) · [Security](SECURITY.md)
 
@@ -130,4 +130,4 @@ Latest local checks on Blood `0.0.28`:
 
 ## License and Support
 
-No license file has been selected yet; this repository is currently **private**. All rights are reserved by the repository owner unless a license is added later. For issues or questions, contact the repository maintainer directly.
+Licensed under the [MIT License](LICENSE). This repository is currently **private**. For issues or questions, contact the repository maintainer directly.
