@@ -3,11 +3,11 @@ namespace blood_pdf_recovery
 priv fn cli_fixture_pdf() -> Vec<u8> {
     let text = "%PDF-1.3\n"
     text.push("5 0 obj\n<<\n/V 2\n/R 3\n/Length 128\n/P 4294967292\n/Filter /Standard\n")
-    text.push("/O <058dd6a7646b79aeddf5a3e27a0f21c4d6cd22791d9714895cecd83de15846ca>\n")
-    text.push("/U <432b69f4e67d84f56aff7a043f51153128bf4e5e4e758a4164004e56fffa0108>\n")
+    text.push("/O <112233445566778899aabbccddeeff00102030405060708090a0b0c0d0e0f011>\n")
+    text.push("/U <ae2096eab5b40cf8a19795a578d86eb628bf4e5e4e758a4164004e56fffa0108>\n")
     text.push(">>\nendobj\n")
     text.push("trailer\n<<\n/Size 6\n")
-    text.push("/ID [ <105a5a70fb40bb119150704e32cbc92c> <105a5a70fb40bb119150704e32cbc92c> ]\n")
+    text.push("/ID [ <0102030405060708090a0b0c0d0e0f10> <0102030405060708090a0b0c0d0e0f10> ]\n")
     text.push("/Encrypt 5 0 R\n>>\n%%EOF\n")
     std.bytes.of_str(text)
 }
@@ -15,14 +15,14 @@ priv fn cli_fixture_pdf() -> Vec<u8> {
 test "parse_args handles all supported flags" {
     let args: Vec<str> = [
         "doc.pdf",
-        "--mask", "AKHPC1856X",
+        "--mask", "QWRAB4291X",
         "-t", "4",
         "--checkpoint", "state.json",
         "--no-color",
     ]
     let parsed = parse_args(args.view_of())?
     assert parsed.pdf_path == "doc.pdf"
-    assert parsed.mask == .Some("AKHPC1856X")
+    assert parsed.mask == .Some("QWRAB4291X")
     assert parsed.threads == 4
     assert parsed.checkpoint == .Some("state.json")
     assert !parsed.no_checkpoint
@@ -30,9 +30,9 @@ test "parse_args handles all supported flags" {
 }
 
 test "parse_args supports equals syntax and rejects conflicting or unknown flags" {
-    let eq_args: Vec<str> = ["doc.pdf", "--mask=AKHPC1856X", "--threads=2", "--color", "--no-checkpoint"]
+    let eq_args: Vec<str> = ["doc.pdf", "--mask=QWRAB4291X", "--threads=2", "--color", "--no-checkpoint"]
     let parsed = parse_args(eq_args.view_of())?
-    assert parsed.mask == .Some("AKHPC1856X")
+    assert parsed.mask == .Some("QWRAB4291X")
     assert parsed.threads == 2
     assert parsed.color_mode == .ForceOn
     assert parsed.no_checkpoint
@@ -61,7 +61,7 @@ test "run_cli prints help to stdout and honors NO_COLOR" {
         std.sys.Stdio.Capture.set_tty(true)
         std.sys.Env.Test.set("NO_COLOR", "1")
         std.sys.Fs.write("/doc.pdf", cli_fixture_pdf())?
-        let args: Vec<str> = ["/doc.pdf", "--mask", "AKHPC185XX"]
+        let args: Vec<str> = ["/doc.pdf", "--mask", "QWRAB429XX"]
         assert run_cli(args.view_of()) == 0
         assert !std.sys.Stdio.Capture.stderr_text()?.contains("\x1b[")
     }
@@ -74,14 +74,14 @@ test "run_cli finds password prints it on stdout and removes checkpoint" {
         write_checkpoint(cp, 0)?
         let args: Vec<str> = [
             "/doc.pdf",
-            "--mask", "AKHPC185XX",
+            "--mask", "QWRAB429XX",
             "--threads", "2",
             "--checkpoint", cp.clone(),
             "--no-color",
         ]
         let code = run_cli(args.view_of())
         assert code == 0
-        assert std.sys.Stdio.Capture.stdout_text()? == "AKHPC1856B\n"
+        assert std.sys.Stdio.Capture.stdout_text()? == "QWRAB4291Q\n"
         let err_out = std.sys.Stdio.Capture.stderr_text()?
         assert err_out.contains("FOUND:")
         assert err_out.contains("PASSWORD FOUND")
@@ -112,9 +112,9 @@ test "run_cli defaults to ignoring stale default checkpoint" {
     provide { std.tasks.PoolTasks, std.sys.MemFs, std.sys.Clock.Fixed, std.sys.Stdio.Capture, std.sys.Env.Empty } {
         std.sys.Fs.write("/doc.pdf", cli_fixture_pdf())?
         write_checkpoint("/doc.pdf.checkpoint", 9_999_999)?
-        let args: Vec<str> = ["/doc.pdf", "--mask", "AKHPC185XX", "--no-color"]
+        let args: Vec<str> = ["/doc.pdf", "--mask", "QWRAB429XX", "--no-color"]
         assert run_cli(args.view_of()) == 0
-        assert std.sys.Stdio.Capture.stdout_text()? == "AKHPC1856B\n"
+        assert std.sys.Stdio.Capture.stdout_text()? == "QWRAB4291Q\n"
         assert std.sys.Stdio.Capture.stderr_text()?.contains("FOUND:")
     }
 }

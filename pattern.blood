@@ -210,8 +210,8 @@ priv fn MaskedPattern.contains(pattern: MaskedPattern, candidate: [u8]) -> bool 
 }
 
 test "mask contains checks membership" {
-    let mask = MaskedPattern.new("AKHXXXXX6B")?
-    assert mask.contains(std.bytes.of_str("AKHPC1856B").view_of())
-    assert !mask.contains(std.bytes.of_str("AKHPC1857B").view_of())
+    let mask = MaskedPattern.new("QWRXXXXX1Q")?
+    assert mask.contains(std.bytes.of_str("QWRAB4291Q").view_of())
+    assert !mask.contains(std.bytes.of_str("QWRAB4292Q").view_of())
     assert !mask.contains(std.bytes.of_str("ZZZZZZZZZZ").view_of())
 }
