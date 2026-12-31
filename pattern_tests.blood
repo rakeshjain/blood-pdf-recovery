@@ -1,0 +1,90 @@
+namespace blood_pdf_recovery
+
+test "total candidates matches field sizes" {
+    assert TOTAL_CANDIDATES == 1_188_137_600_000u64
+}
+
+test "index_to_candidate roundtrip" {
+    let indices: Vec<u64> = [0, 1, 26, 100, 1_000_000, TOTAL_CANDIDATES - 1]
+    for idx in indices {
+        let .Some(candidate) = index_to_candidate(idx) else {
+            assert false
+            return
+        }
+        let .Some(back) = candidate_to_index(candidate) else {
+            assert false
+            return
+        }
+        assert back == idx
+    }
+    assert index_to_candidate(TOTAL_CANDIDATES).is_none()
+}
+
+test "first and last candidates" {
+    let .Some(first) = index_to_candidate(0) else {
+        assert false
+        return
+    }
+    assert first == std.bytes.of_str("AAAAA0000A").view_of()
+
+    let .Some(last) = index_to_candidate(TOTAL_CANDIDATES - 1) else {
+        assert false
+        return
+    }
+    assert last == std.bytes.of_str("ZZZTZ9999Z").view_of()
+}
+
+test "middle set last char is T" {
+    assert MIDDLE_SET[MIDDLE_SET.len() - 1] == 84u8
+}
+
+test "pattern validation" {
+    assert matches_pattern("ABCFA0000Z")
+    assert !matches_pattern("abcFA0000Z")
+    assert !matches_pattern("ABCFA0000Z!")
+    assert !matches_pattern("ABCXAA0000Z")
+    assert !matches_pattern("0BCFA0000Z")
+}
+
+test "mask AKHXXXXX6B size" {
+    let mask = MaskedPattern.new("AKHXXXXX6B")?
+    assert mask.len() == 260_000u64
+}
+
+test "mask fixed positions" {
+    let mask = MaskedPattern.new("AKHXXXXX6B")?
+    let .Some(first) = mask.candidate_at(0) else {
+        assert false
+        return
+    }
+    assert first[0..3] == std.bytes.of_str("AKH").view_of()
+    assert first[8..9] == std.bytes.of_str("6").view_of()
+    assert first[9..10] == std.bytes.of_str("B").view_of()
+}
+
+test "mask roundtrip and contains" {
+    let mask = MaskedPattern.new("AKHXXXXX6B")?
+    let indices: Vec<u64> = [0, 1, 100, 12345, 259999, mask.len() - 1]
+    for idx in indices {
+        let .Some(candidate) = mask.candidate_at(idx) else {
+            assert false
+            return
+        }
+        let .Some(back) = mask.index_of(candidate) else {
+            assert false
+            return
+        }
+        assert back == idx
+    }
+    assert mask.candidate_at(mask.len()).is_none()
+    assert mask.contains(std.bytes.of_str("AKHPC1856B").view_of())
+    assert !mask.contains(std.bytes.of_str("AKHPC1857B").view_of())
+}
+
+test "mask rejects invalid char and invalid length" {
+    let bad_char = try { MaskedPattern.new("AKHXXXXX6!")? }
+    assert bad_char is .Err(.InvalidMaskChar { .. })
+
+    let bad_len = try { MaskedPattern.new("AKH")? }
+    assert bad_len is .Err(.InvalidMaskLength { got: 3 })
+}
