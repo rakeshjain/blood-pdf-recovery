@@ -24,5 +24,5 @@ If you discover a security or privacy issue:
 
 - `pdf.blood` reads the entire input PDF into memory (`std.sys.Fs.read`); very large untrusted files can consume proportional RAM.
 - Input validation covers classic trailer `/Encrypt` dictionaries, `/R` (`2` or `3`), `/Length` (`8..=128`, multiple of `8`), and `i64` integer overflow in `parse_int`.
-- Blood `0.0.28` notes that `std.crypto` is early pre-alpha and unaudited; this tool is strictly for local offline recovery of legacy R2/R3 PDFs, not general-purpose cryptography.
+- Blood `0.0.30` notes that `std.crypto` remains early pre-alpha and unaudited; this tool is strictly for local offline recovery of legacy R2/R3 PDFs, not general-purpose cryptography.
 - Automated dependency/secret scanning is not configured on the GitHub remote (`security_and_analysis` unavailable on this private repository plan).

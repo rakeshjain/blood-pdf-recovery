@@ -5,6 +5,8 @@ All notable changes are recorded from the repository's actual commit history. No
 ## Unreleased
 
 ### Added
+- One-click setup script ([`scripts/setup.sh`](scripts/setup.sh)) checking base tools, Clang/LLD version floors, and SHA-256 verified Blood `0.0.30`.
+- Clang/LLD prerequisite and troubleshooting documentation in `README.md` and `CONTRIBUTING.md`.
 - `package.blood` compiler version pin (`toolchain: "0.0.28"`).
 - `PdfError.UnsupportedRevision` validation (explicitly accepts only ISO 32000-1 R2/R3), `/Length` validation (`8..=128`, multiple of `8`), and `i64` overflow protection in `parse_int`.
 - `NO_COLOR` environment variable support in `cli.blood` (`Auto` color mode).
@@ -14,6 +16,8 @@ All notable changes are recorded from the repository's actual commit history. No
 - Edge-case tests for unsupported revisions, invalid `/Length`, `parse_int` overflow, `--help` stdout routing, `NO_COLOR`, checkpoint writes via `search()` and `run_cli()`.
 
 ### Changed
+- Upgraded Blood toolchain pin from `0.0.28` to `0.0.30` and updated CI, `README.md`, `CONTRIBUTING.md`, `docs/architecture.md`, and `SECURITY.md`.
+- Updated `.github/workflows/ci.yml` to verify and install Blood `0.0.30`, ensure Clang 16+ / `lld`, and validate `scripts/setup.sh`.
 - `--checkpoint PATH` now routes to sequential exact-order checkpointing so progress is actually persisted and resumes never skip unchecked candidates.
 - Removed duplicate progress-bar string building in `search.blood` by reusing `build_bar`.
 - Updated `.gitignore` to ignore `blood_pdf_recovery` and `files-to-process/`.

@@ -4,8 +4,20 @@ Thank you for contributing to `blood-pdf-recovery`.
 
 ## Prerequisites
 
-- Blood toolchain `0.0.28` (pinned in [`package.blood`](package.blood))
+- Blood toolchain `0.0.30` (pinned in [`package.blood`](package.blood))
+- Native compiler & linker:
+  - **x86_64 / Windows arm64:** Clang **16+** and `lld`
+  - **Non-Windows arm64 (Linux arm64 / macOS arm64):** upstream Clang **18+** or Apple Clang **17+** (and `lld` on Linux)
 - Git
+
+Run [`scripts/setup.sh`](scripts/setup.sh) (`./scripts/setup.sh --check` to inspect only) to check prerequisites and install missing dependencies automatically. Manual install examples:
+
+- **Ubuntu / Debian:** `sudo apt-get install clang lld` (on **Debian 12 arm64:** `sudo apt-get install clang-19 lld-19`)
+- **Fedora:** `sudo dnf install clang lld`
+- **Arch Linux:** `sudo pacman -S clang lld`
+- **Amazon Linux 2023:** `sudo dnf install clang18 lld18` (default `clang` is 15.0.7; Blood auto-discovers `clang-18` / `ld.lld-18`)
+
+If multiple Clang versions are installed, set `BLOOD_CC=/path/to/clang`. For older checkouts pinned before `0.0.30`, use `BLOOD_TOOLCHAIN=0.0.28` or `BLOOD_TOOLCHAIN=local`. Note that `blood test --engine vm` only runs pure tests (12/39 tests require native host effects).
 
 ## Local Development Workflow
 
