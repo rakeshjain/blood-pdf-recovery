@@ -34,3 +34,10 @@
 - [x] Replace real personal test fixtures with synthetic vectors (`QWRAB4291Q` / `QWRXXXXX1Q`)
 - [x] Add MIT `LICENSE`, `.github/workflows/ci.yml` (SHA-256 verified Blood `0.0.28`), and remove stale `blood_pdf_recovery` binary
 - [ ] Owner action: move `files-to-process/` outside the repo and run coordinated git history rewrite (`git filter-repo`) if purging prior commits from remote history
+
+## Phase 6: Upgrade to Blood 0.0.30 & Setup Script
+- [x] Upgrade `package.blood` toolchain pin from `0.0.28` to `0.0.30` via `blood rewrite --to 0.0.30 --from 0.0.28` (preview then `--apply`)
+- [x] Add one-click setup script (`scripts/setup.sh`) checking/installing Clang/LLD and SHA-256 verified Blood `0.0.30`
+- [x] Update `.github/workflows/ci.yml` with Blood `0.0.30`, verified SHA-256, and Clang/LLD 16+ check/install
+- [x] Update `README.md`, `CONTRIBUTING.md`, `docs/architecture.md`, `SECURITY.md`, and add an entry to `CHANGELOG.md`
+- [x] Verify with `blood --version`, `blood check`, `blood test`, `blood lint`, `blood build --release -o blood-pdf-recovery`, `./blood-pdf-recovery --help`, and `./scripts/setup.sh --check`

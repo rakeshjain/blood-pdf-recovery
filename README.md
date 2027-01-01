@@ -4,7 +4,7 @@
 
 Multi-threaded Blood CLI for recovering forgotten user passwords on **your own** ISO 32000-1 (Revision 2 / Revision 3) Standard Security Handler encrypted PDFs using fixed 10-character pattern masks.
 
-> **Status:** Early development (`0.1.0`, Blood `0.0.28` pinned in [`package.blood`](package.blood)) · Private repository · [MIT License](LICENSE)
+> **Status:** Early development (`0.1.0`, Blood `0.0.30` pinned in [`package.blood`](package.blood)) · Private repository · [MIT License](LICENSE)
 
 [Quick Start](#quick-start) · [Usage](#usage) · [Pattern Format](#pattern-and-mask-format) · [Architecture](docs/architecture.md) · [Limitations](#limitations) · [Security](SECURITY.md)
 
@@ -26,7 +26,34 @@ Use this tool **only** on PDF files you own or have explicit permission to recov
 
 ## Prerequisites
 
-- **Blood toolchain:** `0.0.28` (pinned in [`package.blood`](package.blood); verify with `blood --version`)
+- **Blood toolchain:** `0.0.30` (pinned in [`package.blood`](package.blood); verify with `blood --version`)
+- **Native compiler & linker:**
+  - **x86_64 / Windows arm64:** Clang **16+** and `lld`
+  - **Non-Windows arm64 (Linux arm64 / macOS arm64):** upstream Clang **18+** or Apple Clang **17+** (and `lld` on Linux)
+
+### One-Click Setup
+
+Run [`scripts/setup.sh`](scripts/setup.sh) to check all prerequisites and install a compatible Clang/LLD plus SHA-256 verified Blood `0.0.30`:
+
+```bash
+# Check prerequisites without modifying the system
+./scripts/setup.sh --check
+
+# Interactive setup (checks and installs missing dependencies)
+./scripts/setup.sh
+
+# Non-interactive install
+./scripts/setup.sh --yes
+```
+
+### Manual Clang/LLD Installation
+
+- **Ubuntu / Debian:** `sudo apt-get install clang lld`
+  - **Debian 12 (`bookworm`) arm64:** `sudo apt-get install clang-19 lld-19` (`clang-18` is not packaged in `bookworm` `main`)
+- **Fedora:** `sudo dnf install clang lld`
+- **Arch Linux:** `sudo pacman -S clang lld`
+- **Amazon Linux 2023:** `sudo dnf install clang18 lld18` (AL2023's default `clang` is 15.0.7; Blood auto-discovers `clang-18` and `ld.lld-18`)
+- **macOS arm64:** `xcode-select --install` (Apple Clang 17+) or `brew install llvm`
 
 ## Quick Start
 
@@ -100,9 +127,15 @@ Every candidate matches:
 
 Total full search space: **`1,188,137,600,000`** candidates. In `--mask`, literal characters fix a position and `X` leaves that position free across its domain.
 
+## Troubleshooting
+
+- **Multiple Clang versions installed / LLVM IR syntax errors** (`expected '{' in function body` / `expected top-level entity`): Ensure Clang 16+ (or 18+ upstream / Apple Clang 17+ on non-Windows arm64) is installed and pass `BLOOD_CC=/path/to/clang` if the wrong compiler is selected.
+- **Working on an older checkout pinned before `0.0.30`:** Blood `0.0.30` raised `OLDEST_CHECKOUT_PIN` to `0.0.30`. Run commands with `BLOOD_TOOLCHAIN=0.0.28` (or `BLOOD_TOOLCHAIN=local`) on trusted older checkouts.
+- **VM test engine limitation:** `blood test --engine vm` only runs pure tests (12/39 tests require native host effects and must run with the native engine via `blood test`).
+
 ## Verification
 
-Latest local checks on Blood `0.0.28`:
+Latest local checks on Blood `0.0.30`:
 
 | Command | Purpose | Result |
 |---|---|---|

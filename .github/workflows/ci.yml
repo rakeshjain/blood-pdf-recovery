@@ -18,12 +18,26 @@ jobs:
     runs-on: ubuntu-latest
     timeout-minutes: 15
     env:
-      BLOOD_VERSION: "0.0.28"
-      BLOOD_TARBALL: "blood-0.0.28-linux-x86_64.tar.gz"
-      BLOOD_SHA256: "6722f48ec0407017595c0539682077132385607710f1657e3766884a6483365b"
+      BLOOD_VERSION: "0.0.30"
+      BLOOD_TARBALL: "blood-0.0.30-linux-x86_64.tar.gz"
+      BLOOD_SHA256: "634709a5df3dcea0b6922ad6d48c426cfe92987f1457c4a13e678ab4915cf1ab"
     steps:
       - name: Checkout repository
         uses: actions/checkout@11d5960a326750d5838078e36cf38b85af677262 # v4
+
+      - name: Ensure Clang 16+ and LLD
+        run: |
+          set -euo pipefail
+          clang_major=""
+          if command -v clang >/dev/null 2>&1; then
+            clang_major="$(clang --version | head -n 1 | sed -nE 's/.*clang version ([0-9]+)\..*/\1/p')"
+          fi
+          if [ -z "$clang_major" ] || [ "$clang_major" -lt 16 ] || ! command -v ld.lld >/dev/null 2>&1; then
+            sudo apt-get update
+            sudo apt-get install -y clang lld
+          fi
+          clang --version | head -n 1
+          ld.lld --version | head -n 1
 
       - name: Install Blood toolchain (SHA-256 verified)
         run: |
@@ -40,6 +54,11 @@ jobs:
             exit 1
           fi
           echo "$(dirname "$blood_bin")" >> "$GITHUB_PATH"
+
+      - name: Validate setup script
+        run: |
+          bash -n scripts/setup.sh
+          ./scripts/setup.sh --check
 
       - name: Show Blood version
         run: blood --version

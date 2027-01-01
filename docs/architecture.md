@@ -6,7 +6,7 @@
 
 | File | Responsibility |
 |---|---|
-| [`package.blood`](../package.blood) | Package metadata, compiler pin (`toolchain: "0.0.28"`), and entry point (`blood_pdf_recovery.main`) |
+| [`package.blood`](../package.blood) | Package metadata, compiler pin (`toolchain: "0.0.30"`), and entry point (`blood_pdf_recovery.main`) |
 | [`lib.blood`](../lib.blood) | Namespace declaration (`blood_pdf_recovery`) |
 | [`cli.blood`](../cli.blood) | Argument parsing (`parse_args`), `NO_COLOR` / TTY color resolution, error formatting, `--help` stdout text, and `run_cli` / `main` |
 | [`pdf.blood`](../pdf.blood) | Classic PDF tokenizer and `/Encrypt` dictionary parser (`parse_encryption_dict`, `read_encryption_dict`) |
